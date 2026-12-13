@@ -210,6 +210,12 @@ After editing extension files, click **Reload** on `chrome://extensions`, then r
 
 When reporting a bug, include the browser version, the button used, and the panel's status message. Use a small example that does not contain private code or credentials.
 
+## Package the extension
+
+In a Git clone, run `npm run package` to create `prompt-fs.zip` from the **latest commit**. Commit any edits you want to include first. The ZIP contains the manifest at its root, the extension files, PNG icons and the license. Tests and development files stay outside the package.
+
+To try the package, extract it into a new folder and follow the [local installation steps](#install-locally). CI also runs the tests against an extracted copy of the ZIP.
+
 ## Project notes
 
 prompt-fs began as a browser-console bridge prototype, became an in-page panel, and moved to Chrome's side panel so folder access never touches the chat site.

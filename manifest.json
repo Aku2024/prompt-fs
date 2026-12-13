@@ -3,7 +3,7 @@
   "name": "prompt-fs",
   "version": "1.0.0",
   "minimum_chrome_version": "116",
-  "description": "Connect a project folder to AI chats like ChatGPT, Claude, Gemini and AI Studio. Fill context, preview the latest reply's files, and save reviewed changes.",
+  "description": "Share selected project files with AI chats. Review edits line by line, then save or undo changes in your local folder.",
   "permissions": [
     "activeTab",
     "scripting",
