@@ -18,7 +18,9 @@ function referencedFile(relative) {
 }
 assert.equal(manifest.manifest_version, 3);
 assert.match(manifest.version, /^\d+(?:\.\d+){0,3}$/);
-assert.ok(manifest.name && manifest.description);
+assert.ok(manifest.name && manifest.description?.trim());
+assert.ok(manifest.description.length <= 132,
+  `Chrome limits the manifest description to 132 characters (got ${manifest.description.length})`);
 assert.deepEqual([...manifest.permissions].sort(), ['activeTab', 'clipboardWrite', 'scripting', 'sidePanel', 'storage'].sort());
 assert.ok(!manifest.host_permissions?.length, 'Use click-scoped activeTab instead of persistent website grants');
 assert.ok(!manifest.content_scripts?.length, 'The bridge should open on toolbar click, not automatically on every page');

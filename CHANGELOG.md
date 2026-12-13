@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Shortened the extension description to fit Chrome's 132-character limit and added a regression check.
+- Added `npm run package` to build a ZIP from the latest commit. CI checks the extracted extension with the same tests as the source.
 - Fixed: **Apply latest reply** couldn't find the AI reply on ChatGPT's late-2026 page, which no longer marks messages with `data-message-author-role`. It now also recognises the newer message markers, keeps the older ones, and reads code boxes that store each line separately with their line breaks intact.
 - Fixed: if browser storage failed, Save could still change files without a stored backup for undo. Save now stops before touching any file and says no files were changed; the review stays so you can try again. If storage fails only when recording that a save finished, the panel says the files changed and the stored backup still lets Undo restore them.
 - Fixed: after a save was cut off by closing the panel or browser, Undo could skip files that had already been written and still report success. Undo now checks every file in an interrupted batch on disk: originals are left alone, the AI's version is restored, and anything edited since blocks the undo and keeps the backups.

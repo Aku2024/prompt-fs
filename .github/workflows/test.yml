@@ -22,3 +22,13 @@ jobs:
         run: for f in service-worker.js src/*.js tests/*.cjs; do node --check "$f"; done
       - name: Run tests
         run: npm test
+      - name: Test the packaged extension
+        if: matrix.node == 22
+        run: |
+          npm run package
+          unpacked="$(mktemp -d)"
+          unzip -q prompt-fs.zip -d "$unpacked"
+          test -f "$unpacked/manifest.json"
+          cp -R tests "$unpacked/"
+          cd "$unpacked"
+          node --test

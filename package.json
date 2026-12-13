@@ -2,10 +2,11 @@
   "name": "prompt-fs-extension",
   "version": "1.0.0",
   "private": true,
-  "description": "A Chrome extension connecting selected project files with Google AI Studio.",
+  "description": "Share selected project files with AI chats. Review edits line by line, then save or undo changes in your local folder.",
   "license": "MIT",
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "package": "git archive --format=zip --output=prompt-fs.zip HEAD -- manifest.json service-worker.js sidepanel.html src \"icons/*.png\" LICENSE"
   },
   "engines": {
     "node": ">=20"
