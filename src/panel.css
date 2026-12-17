@@ -91,7 +91,19 @@ pre > span { display: block; padding: 0 10px; }
 #review-pane { margin-top: 10px; }
 #review-pane h2 { margin: 0 0 6px; font-size: 13px; }
 .review-actions { display: flex; gap: 6px; margin-top: 8px; }
-.review-actions #write { flex: 1; }
+.review-actions #write, .review-actions #copy-handoff { flex: 1; }
+.auto-pane { margin-top: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); display: grid; gap: 6px; }
+.auto-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.auto-toggle-label { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; cursor: pointer; margin-right: auto; }
+.auto-toggle-label input { margin: 0; accent-color: var(--ink); width: 15px; height: 15px; flex: none; }
+.auto-threshold-label { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; }
+#auto-threshold { width: 58px; padding: 3px 6px; font: 12px var(--mono); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; text-align: right; }
+.auto-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.auto-actions .small { flex: 0 0 auto; }
+.auto-meta { font: 11.5px/1.35 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+#handoff-pane { margin-top: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); }
+#handoff-pane h2 { margin: 0 0 6px; font-size: 13px; }
+#handoff-prompt { height: 140px; margin-bottom: 0; }
 #advanced .group { margin: 8px 0 12px; }
 #advanced h3 { margin: 0 0 6px; font-size: 12px; color: var(--muted); font-weight: 600; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; }

@@ -75,6 +75,15 @@ If the AI needs to see a file you didn't share, it writes `READ_FILE: path` line
 
 Each file in the reply is listed as **new file**, **modified**, **unchanged** or **edited since sharing**, with a count of added and removed lines. Click a file to see its changes, with removed lines in red and added lines in green. Untick anything you don't want, then click **Save N files**. Files you edited after sharing them are blocked; **Discard** drops the whole reply.
 
+### Auto-serve `READ_FILE` loop and fresh-chat handoff
+
+Below the three steps is an optional **Auto-serve READ_FILE loop** control. It is **off by default**, never stays active across panel reloads, and **never** writes AI code edits to disk automatically — saving files always requires your review and click in the review pane.
+
+- **Automatic file serving:** When you tick **Auto-serve READ_FILE loop**, prompt-fs pins the current chat tab and polls for finished replies. Whenever the AI replies with `READ_FILE:` lines, prompt-fs reads safe requested files, pastes them into the chat box, and submits the message automatically until the AI stops requesting files (staging any final file edits in the review pane) or completes a prose-only reply.
+- **Safety guards and pauses:** Auto-serve pauses immediately and hands control back to you if a requested file looks like a **possible secret** (opening the request list for manual review), if the chat box already contains unsent draft text, if the AI requests the exact same file set twice in a row, after 25 auto-served rounds, if the combined prompt exceeds 2 MB, or if the pinned chat tab closes or navigates to an unsupported site. Press **Stop auto** at any time to halt immediately.
+- **Token threshold & 1M-token wrap-up:** The panel reads the chat page's live token counter (for example on Google AI Studio) or falls back to an estimated token count. When the next reply would reach your threshold (default `850`k tokens, adjustable in thousands), prompt-fs stops serving new files, tells the AI to finish the original task with what it already has, and asks for a `HANDOFF_STATE:` summary if work remains.
+- **Fresh-chat continuation prompt:** After the wrap-up reply arrives (or anytime you click **Fresh-chat prompt**), prompt-fs opens **Fresh-chat continuation prompt** with a copy-pastable prompt containing the original task, files already shared in the session, any deferred `READ_FILE:` requests, the `HANDOFF_STATE:` summary, and the `prompt-fs` reply-format reminder so you can continue seamlessly in a fresh chat window.
+
 **More tools** holds undo and backup downloads, chat box choice and clipboard copy, the fallback for replies that aren't detected, and **Link a different folder** and **Forget folder and history**.
 
 ## How the model should return files
@@ -171,7 +180,7 @@ Recovery downloads can contain private source code. Keep those files out of publ
 - Up to 200 KB per file, 2 MB per response/context, and 100 file updates per batch.
 - Scanning stops at 10,000 entries or 20 directory levels.
 - Recovery history retains up to 20 batches or 20 MB of original/proposed contents. At the limit, download backups, then use **Forget folder and history** to start fresh.
-- No background auto-save or automatic execution of generated code is provided. Files are only deleted when a reply asks for it and you save that change.
+- No background auto-save or automatic execution of generated code is provided. Auto-serve only submits requested project files when explicitly enabled; files are only written or deleted when you review and save that change.
 
 ## Development
 
@@ -202,7 +211,7 @@ Run the packaged tests with Node.js and npm:
 npm test
 ```
 
-Node.js 20 or newer is needed only for development tests; installation and normal use need no Node.js or package installation. The included tests run 39 regression checks (the side panel and chat helper together, with simulated files, chat page and browser storage) and six extension-package checks.
+Node.js 20 or newer is needed only for development tests; installation and normal use need no Node.js or package installation. The included tests run 53 regression checks (the side panel and chat helper together, with simulated files, chat page and browser storage) and six extension-package checks.
 
 The side panel was also tested with the real extension loaded in Chromium, against a simulated ChatGPT page and a real browser-private folder: linking, sending, applying an edit and a deletion, reloading the panel, undoing, reconnecting after the chat tab reloaded, and the no-access message. The native folder-picker dialog and the toolbar click itself still need a manual check in your Chrome.
 

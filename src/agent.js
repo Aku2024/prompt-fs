@@ -5,7 +5,12 @@
 (() => {
   if (globalThis.promptFsAgent) return; // Already listening in this tab.
   globalThis.promptFsAgent = true;
-  const { LIMIT, bytes, headerPath, validateFiles, parse, deletePath, detectLatestReply, filesFromReply, fileRequests } = globalThis.promptFs;
+  const {
+    LIMIT, bytes, headerPath, validateFiles, parse, deletePath,
+    detectLatestReply, filesFromReply, fileRequests,
+    readTokenUsage, extractOriginalTask, extractLatestReplyText, extractRequestText, detectReplyError,
+    estimateChatTokens, isGenerating
+  } = globalThis.promptFs;
 
   // Main prompt editors on supported chat sites (ChatGPT, Claude, Gemini, DeepSeek, AI Studio and others).
   const PROMPT_BOXES = '#prompt-textarea, div.ProseMirror[contenteditable="true"], rich-textarea .ql-editor, textarea#chat-input, ms-prompt-input-wrapper textarea, ms-autosize-textarea textarea, textarea[aria-label*="prompt" i], textarea[placeholder*="Ask" i], textarea[placeholder*="Message" i]';
@@ -30,19 +35,217 @@
     return all;
   }
 
-  async function fill(prompt) {
+  const COMPOSER_ROOT = 'form, ms-prompt-input-wrapper, ms-chunk-editor, [data-testid*="composer"]';
+  const AI_STUDIO_SEND = ['ms-run-button button', 'button.run-button', 'button[aria-label="Run"]', 'button[aria-label="Run prompt"]'];
+  const GENERIC_SEND = ['button[data-testid="send-button"]', 'button[aria-label="Send prompt"]', 'button[aria-label="Send message"]', 'button[aria-label="Send Message"]', 'button[type="submit"]'];
+
+  function readBoxText(box) {
+    if (!box) return '';
+    return box.matches?.('textarea') ? (box.value || '') : (box.innerText ?? box.textContent ?? '');
+  }
+
+  function findComposerRoots(target) {
+    const roots = [];
+    let node = target;
+    while (node) {
+      const found = node.closest?.(COMPOSER_ROOT);
+      if (found) {
+        if (!roots.includes(found)) roots.push(found);
+        if (found.parentElement) { node = found.parentElement; continue; }
+      }
+      const root = node.getRootNode?.();
+      if (root && root.host) { node = root.host; continue; }
+      break;
+    }
+    return roots;
+  }
+
+  function collectScopes(root) {
+    const scopes = [root];
+    const seen = new Set(scopes);
+    const walk = node => {
+      if (!node) return;
+      if (node.shadowRoot && !seen.has(node.shadowRoot)) {
+        seen.add(node.shadowRoot);
+        scopes.push(node.shadowRoot);
+        walk(node.shadowRoot);
+      }
+      for (const child of node.children || []) walk(child);
+    };
+    walk(root?.nodeType ? root : (root?.body || root));
+    return scopes;
+  }
+
+  function isSendButtonCandidate(btn) {
+    if (!btn || btn.closest?.('#prompt-fs, [hidden], [aria-hidden="true"]')) return false;
+    const label = `${btn.getAttribute?.('aria-label') || ''} ${btn.textContent || ''}`;
+    return !/feedback|\bstop\b/i.test(label);
+  }
+
+  function isSendButtonReady(btn) {
+    if (!isSendButtonCandidate(btn) || btn.disabled || btn.hidden) return false;
+    if (btn.getAttribute?.('aria-disabled') === 'true' || btn.closest?.('[aria-disabled="true"]')) return false;
+    if (typeof getComputedStyle === 'function') {
+      const style = getComputedStyle(btn);
+      if (style && (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0')) return false;
+    }
+    return !btn.getClientRects || btn.getClientRects().length > 0;
+  }
+
+  function findSendButton(target) {
+    const composerRoots = findComposerRoots(target);
+    const searchRoots = [...composerRoots];
+    let sawComposerCandidate = false;
+    const queryInRoot = root => {
+      const scopes = collectScopes(root);
+      const candidates = [];
+      for (const sel of AI_STUDIO_SEND) {
+        for (const scope of scopes) candidates.push(...scope.querySelectorAll(sel));
+      }
+      for (const scope of scopes) {
+        for (const runBtn of scope.querySelectorAll('ms-run-button')) {
+          if (runBtn.shadowRoot) candidates.push(...runBtn.shadowRoot.querySelectorAll('button'));
+        }
+      }
+      for (const sel of GENERIC_SEND) {
+        for (const scope of scopes) candidates.push(...scope.querySelectorAll(sel));
+      }
+      for (const btn of candidates) {
+        if (!isSendButtonCandidate(btn)) continue;
+        if (root !== document) sawComposerCandidate = true;
+        if (isSendButtonReady(btn)) return btn;
+      }
+      return null;
+    };
+    for (const root of searchRoots) {
+      const hit = queryInRoot(root);
+      if (hit) return hit;
+    }
+    if (!sawComposerCandidate) return queryInRoot(document);
+    return null;
+  }
+
+  async function submitChatBox(target) {
+    const deadline = Date.now() + 2000;
+    let btn = findSendButton(target);
+    for (let i = 0; i < 40 && !btn && Date.now() < deadline; i++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      btn = findSendButton(target);
+    }
+    if (btn) {
+      btn.click();
+      return { ok: true, sent: true };
+    }
+    const isAiStudio = /aistudio\.google\.com$/i.test(location?.hostname || '') ||
+      !!document.querySelector('ms-prompt-input-wrapper, ms-run-button, ms-chat-turn');
+    const beforeDraft = readBoxText(target);
+    target.focus?.();
+    const eventOpts = {
+      key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
+      ctrlKey: isAiStudio, bubbles: true, composed: true, cancelable: true
+    };
+    let notCancelled = true;
+    let down = null;
+    if (typeof KeyboardEvent === 'function') {
+      down = new KeyboardEvent('keydown', eventOpts);
+      notCancelled = target.dispatchEvent(down);
+      target.dispatchEvent(new KeyboardEvent('keypress', eventOpts));
+      target.dispatchEvent(new KeyboardEvent('keyup', eventOpts));
+    }
+    if (!notCancelled || down?.defaultPrevented) {
+      return { ok: true, sent: true };
+    }
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const afterDraft = readBoxText(target);
+    if (!afterDraft.trim() || afterDraft !== beforeDraft || isGenerating(document)) {
+      return { ok: true, sent: true };
+    }
+    return { ok: false, sendFailed: true, error: 'Could not find an enabled Send/Run button or submit the chat box.' };
+  }
+
+  function decodeBase64Bytes(b64) {
+    const bin = atob(String(b64 || ''));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+
+  async function attachImages(target, images) {
+    if (!Array.isArray(images) || !images.length) return { attached: 0 };
+    if (typeof DataTransfer !== 'function' || typeof File !== 'function') {
+      throw Error('This browser context does not support attaching PNG images.');
+    }
+    const dt = new DataTransfer();
+    for (const img of images) {
+      const file = new File([decodeBase64Bytes(img.base64)], img.name || 'page.png', { type: img.mimeType || 'image/png' });
+      dt.items.add(file);
+    }
+    target.focus?.();
+    let handled = false;
+    if (typeof ClipboardEvent === 'function') {
+      const pasteEvent = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+      if (!pasteEvent.clipboardData) {
+        try { Object.defineProperty(pasteEvent, 'clipboardData', { value: dt }); } catch {}
+      }
+      handled = !target.dispatchEvent(pasteEvent) || pasteEvent.defaultPrevented;
+    }
+    if (!handled) {
+      const dropRoot = findComposerRoots(target)[0] || target.parentElement || target;
+      if (typeof DragEvent === 'function') {
+        for (const type of ['dragenter', 'dragover', 'drop']) {
+          const ev = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt });
+          if (!ev.dataTransfer) {
+            try { Object.defineProperty(ev, 'dataTransfer', { value: dt }); } catch {}
+          }
+          if (type === 'drop') handled = !dropRoot.dispatchEvent(ev) || ev.defaultPrevented;
+          else dropRoot.dispatchEvent(ev);
+        }
+      }
+    }
+    if (!handled) {
+      const composerRoot = findComposerRoots(target)[0] || document;
+      const scopes = collectScopes(composerRoot);
+      let fileInput = null;
+      for (const s of scopes) {
+        const candidates = [...(s.querySelectorAll?.('input[type="file"]') || [])];
+        fileInput = candidates.find(inp => images.length <= 1 || inp.multiple) || null;
+        if (fileInput) break;
+      }
+      if (fileInput) {
+        try {
+          fileInput.files = dt.files;
+          fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+          fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+          handled = true;
+        } catch {}
+      }
+    }
+    if (!handled) {
+      throw Error('This chat box did not accept pasted or dropped PNG attachments. Try dragging the exported PNGs into the chat manually.');
+    }
+    await new Promise(resolve => setTimeout(resolve, 250));
+    return { ok: true, attached: dt.files.length, handled };
+  }
+
+  async function resolveChatTarget() {
     if (chatTarget && !usableChatBox(chatTarget)) chatTarget = null;
     if (!chatTarget) {
       const candidates = availableChatBoxes();
       if (candidates.length !== 1) throw Error(candidates.length ? 'This page has several text boxes. Open More tools, click Choose chat box, then click your message box.' : 'No chat box found on this page. Open More tools and use Choose chat box or Copy files to clipboard.');
       chatTarget = candidates[0];
     }
-    const target = chatTarget, textarea = target.matches('textarea');
-    const draft = textarea ? target.value : target.innerText;
+    return chatTarget;
+  }
+
+  async function fill(prompt, { autoSend = false, rejectNonEmptyDraft = false, appendTaskMarker = !autoSend, images = null } = {}) {
+    const target = await resolveChatTarget(), textarea = target.matches('textarea');
+    const draft = readBoxText(target);
+    if (rejectNonEmptyDraft && draft.trim()) return { ok: false, draftBlocked: true };
     // Rich editors (ProseMirror, Quill) turn newlines into paragraphs, so compare text with whitespace collapsed.
-    const same = textarea ? text => text : text => text.replace(/\s+/g, ' ').trim();
-    if (same(draft).includes(same(prompt))) return { already: true };
-    const addition = (draft.trim() ? '\n\n' : '') + prompt + (draft.trim() ? '' : '\n\nMY TASK: ');
+    // HTML <textarea> normalizes CRLF/CR line endings to LF on assignment, so normalize line endings when comparing.
+    const same = textarea ? text => String(text).replace(/\r\n?/g, '\n') : text => String(text).replace(/\s+/g, ' ').trim();
+    if (same(draft).includes(same(prompt)) && !(Array.isArray(images) && images.length)) return { already: true };
+    const addition = (draft.trim() ? '\n\n' : '') + prompt + (appendTaskMarker && !draft.trim() ? '\n\nMY TASK: ' : '');
     if (bytes(draft + addition) > LIMIT) throw Error('Draft plus context exceeds 2 MB. Select fewer files.');
     if (textarea && target.maxLength >= 0 && (draft + addition).length > target.maxLength) throw Error('The chat box length limit would be exceeded. Select fewer files.');
     target.focus();
@@ -54,7 +257,7 @@
       if (!setter) throw Error('This editor needs manual paste. Use Copy files to clipboard in More tools.');
       setter.call(target, draft + addition);
       target.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: addition }));
-      target.setSelectionRange(target.value.length, target.value.length);
+      target.setSelectionRange?.(target.value.length, target.value.length);
     } else {
       const selection = window.getSelection(), range = document.createRange();
       range.selectNodeContents(target); range.collapse(false); selection.removeAllRanges(); selection.addRange(range);
@@ -62,8 +265,10 @@
     }
     // Give framework-controlled editors a chance to accept or reject the input.
     await new Promise(resolve => setTimeout(resolve, 50));
-    const result = textarea ? target.value : target.innerText;
+    const result = readBoxText(target);
     if (!target.isConnected || !same(result).startsWith(same(draft)) || !same(result).includes(same(prompt))) throw Error('The chat editor changed or rejected the inserted text. Check the draft, then use Copy files to clipboard in More tools if needed.');
+    if (Array.isArray(images) && images.length) await attachImages(target, images);
+    if (autoSend) return await submitChatBox(target);
     return { ok: true };
   }
 
@@ -111,7 +316,7 @@
     const scope = detectLatestReply(document);
     if (!replyIds.has(scope)) replyIds.set(scope, nextReplyId++);
     // The AI may ask to see files (READ_FILE: path) as well as, or instead of, changing some.
-    const requests = fileRequests(scope.innerText || scope.textContent || '');
+    const requests = fileRequests(extractRequestText(scope));
     let files = [];
     try { files = filesFromReply(scope, { parse, headerPath, validateFiles, inventoryPaths }); }
     catch (error) { if (!requests.length) throw error; }
@@ -144,11 +349,99 @@
     return validateFiles(files);
   }
 
+  function fingerprintReply(requests, text) {
+    const key = `${requests.join('\n')}\0${text.length}\0${text.slice(0, 200)}\0${text.slice(-200)}`;
+    let hash = 2166136261;
+    for (let i = 0; i < key.length; i++) {
+      hash ^= key.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `${text.length}:${requests.length}:${(hash >>> 0).toString(36)}`;
+  }
+
+  function getDraftNonEmpty() {
+    try {
+      if (chatTarget && !usableChatBox(chatTarget)) chatTarget = null;
+      let box = chatTarget;
+      if (!box) {
+        const candidates = availableChatBoxes();
+        if (candidates.length === 1) box = candidates[0];
+      }
+      return Boolean(readBoxText(box).trim());
+    } catch {
+      return false;
+    }
+  }
+
+  function status(inventoryPaths = []) {
+    const tokenUsage = readTokenUsage(document) || { used: estimateChatTokens(document), limit: 1_000_000, source: 'estimated' };
+    const originalTask = extractOriginalTask(document);
+    const draftNonEmpty = getDraftNonEmpty();
+    let scope = null;
+    let generating = false;
+    let hasReply = false;
+    try {
+      scope = detectLatestReply(document);
+      hasReply = true;
+      generating = isGenerating(document, scope);
+    } catch (error) {
+      const message = error?.message || String(error);
+      if (/still generating|newest turn is your prompt|newest message is your prompt/i.test(message)) {
+        generating = true;
+      } else {
+        generating = isGenerating(document);
+      }
+    }
+    if (!hasReply || !scope) {
+      return {
+        generating,
+        hasReply: false,
+        replyId: null,
+        replyFingerprint: '',
+        requests: [],
+        files: [],
+        replyText: '',
+        originalTask,
+        tokenUsage,
+        draftNonEmpty
+      };
+    }
+    if (!replyIds.has(scope)) replyIds.set(scope, nextReplyId++);
+    const fullText = extractLatestReplyText(scope);
+    const requests = fileRequests(extractRequestText(scope));
+    const replyError = requests.length ? '' : detectReplyError(scope);
+    let files = [];
+    try { files = filesFromReply(scope, { parse, headerPath, validateFiles, inventoryPaths }); } catch {}
+    const replyText = fullText.length <= 12000
+      ? fullText
+      : `${fullText.slice(0, 4000)}\n...\n${fullText.slice(-8000)}`;
+    return {
+      generating,
+      hasReply: true,
+      replyId: replyIds.get(scope),
+      replyFingerprint: fingerprintReply(requests, fullText),
+      requests,
+      files,
+      replyText,
+      replyError: files.length ? '' : replyError,
+      originalTask,
+      tokenUsage,
+      draftNonEmpty
+    };
+  }
+
   const handlers = {
     ping: () => ({ ok: true, host: location.hostname }),
-    fill: msg => fill(msg.prompt),
+    fill: msg => fill(msg.prompt, {
+      autoSend: !!msg.autoSend,
+      rejectNonEmptyDraft: !!msg.rejectNonEmptyDraft,
+      appendTaskMarker: msg.appendTaskMarker !== undefined ? !!msg.appendTaskMarker : !msg.autoSend,
+      images: Array.isArray(msg.images) ? msg.images : null
+    }),
+    attach: async msg => attachImages(await resolveChatTarget(), msg.images || []),
     choose: () => chooseChatBox(),
     latest: msg => latestReply(msg.inventoryPaths || []),
+    status: msg => status(msg.inventoryPaths || []),
     selectedFiles: () => ({ files: selectedFiles() }),
     selectedText: () => {
       const text = window.getSelection()?.toString();

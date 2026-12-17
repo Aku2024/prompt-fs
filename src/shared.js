@@ -3,7 +3,7 @@
 // helper that runs in the chat tab.
 (() => {
   const promptFs = globalThis.promptFs = globalThis.promptFs || {};
-  const LIMIT = 2_000_000, FILE_LIMIT = 200_000;
+  const LIMIT = 2_000_000, FILE_LIMIT = 500_000, SCAN_LIMIT = 25_000_000;
   const excluded = /^(node_modules|\.git|dist|build|\.next|\.vscode|coverage|vendor|\.prompt-fs-backups)$/i;
   const sensitive = /(^|\/)(\.env(?:\..*)?|.*\.(pem|key|p12|pfx)|credentials(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|package-lock\.json|yarn\.lock)$/i;
   const secret = /-----BEGIN .*PRIVATE KEY-----|(?:api[_-]?key|secret|password|access[_-]?token)["']?\s*[=:]\s*["']?[^\s"']{12,}|\b(?:ghp_|sk_live_|sk-|AKIA)[A-Za-z0-9_-]{12,}/i;
@@ -33,7 +33,7 @@
       if (!f || typeof f !== 'object') throw Error('Every file needs a path and content.');
       pathCheck(f.path);
       if (f.delete === true) { f.content = ''; }
-      if (typeof f.content !== 'string' || f.content.includes('\0') || new TextDecoder('utf-8', { ignoreBOM: true }).decode(new TextEncoder().encode(f.content)) !== f.content || bytes(f.content) > FILE_LIMIT) throw Error('Invalid UTF-8 text content or file over 200 KB: ' + f.path);
+      if (typeof f.content !== 'string' || f.content.includes('\0') || new TextDecoder('utf-8', { ignoreBOM: true }).decode(new TextEncoder().encode(f.content)) !== f.content || bytes(f.content) > FILE_LIMIT) throw Error('Invalid UTF-8 text content or file over 500 KB: ' + f.path);
       total += bytes(f.content); const key = pathKey(f.path);
       if (seen.has(key)) throw Error('Duplicate destination: ' + f.path); seen.add(key);
     }
@@ -78,11 +78,41 @@
     const paths = [];
     for (const line of String(text).replace(/\r\n/g, '\n').split('\n')) {
       const match = line.match(REQUEST);
-      const path = match?.[1].replace(/^(?:\.\/)+/, '');
+      let path = match?.[1]?.trim();
+      if (!path) continue;
+      // Strip trailing LLM annotations after a file extension or line range (e.g. "src/app.py:10-40 (auth)" or "src/app.py — auth").
+      const annotated = path.match(/^(.+?(?:\.[a-z0-9]{1,8})?(?:[:#]L?\d+(?:-L?\d+)?)?)\s+(?:\([^)]*\)|[—–].*|#.*)$/i);
+      if (annotated && annotated[1].trim()) path = annotated[1].trim();
+      // Normalize Windows backslashes and strip leading "./" or "/".
+      path = path.replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '').replace(/^[`"']|[`"']$/g, '').trim();
       if (path && !paths.includes(path) && paths.length < max) paths.push(path);
     }
     return paths;
   }
+  function parseRequestSpec(spec) {
+    const raw = String(spec || '').trim();
+    const match = raw.match(/^(.+?)[:#]L?(\d+)(?:-L?(\d+))?$/i);
+    if (match) {
+      const startLine = Number(match[2]);
+      const endLine = match[3] ? Number(match[3]) : startLine;
+      if (Number.isInteger(startLine) && Number.isInteger(endLine) && startLine >= 1 && endLine >= startLine) {
+        return { spec: raw, path: match[1].trim(), startLine, endLine };
+      }
+    }
+    return { spec: raw, path: raw, startLine: null, endLine: null };
+  }
+  function sliceLines(content, startLine, endLine) {
+    const lines = String(content).replace(/\r\n/g, '\n').split('\n');
+    const total = lines.length;
+    const start = Math.max(1, Math.min(startLine, Math.max(1, total)));
+    const end = Math.max(start, Math.min(endLine, total));
+    const out = [];
+    for (let i = start; i <= end; i++) out.push(`${i}: ${lines[i - 1] ?? ''}`);
+    if (startLine > total || endLine > total) {
+      out.push(`(note: file has ${total} lines; requested ${startLine}-${endLine})`);
+    }
+    return { text: out.join('\n'), start, end, total };
+  }
   const onlyRequests = text => { const lines = String(text).split('\n').filter(l => l.trim()); return lines.length > 0 && lines.every(l => REQUEST.test(l)); };
-  Object.assign(promptFs, { fileRequests, onlyRequests, LIMIT, FILE_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, headerPath, validateFiles, parse });
+  Object.assign(promptFs, { fileRequests, parseRequestSpec, sliceLines, onlyRequests, LIMIT, FILE_LIMIT, SCAN_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, headerPath, validateFiles, parse });
 })();

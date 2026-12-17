@@ -7,8 +7,41 @@
    * .model-prompt-container, and ms-code-block ... pre > code.
    * Other sites are matched by their assistant message markers below. Those
    * markers come from each site's public page structure and can change. */
+  const EXCLUDED_UI = '#prompt-fs, [hidden], [aria-hidden="true"]';
+  const ASSISTANT_SELECTOR = [
+    // ChatGPT's 2026 layout (no data-message-author-role): each message is a
+    // unit whose key ends in its role, e.g. "...:1:assistant".
+    '[data-content-search-unit-key$=":assistant"]', '[data-chatgpt-search-unit-key$=":assistant"]',
+    // ChatGPT before late 2026, and sites using the same convention
+    '[data-message-author-role="assistant"]', '[data-message-role="assistant"]',
+    '[data-role="assistant"]', '[data-role="model"]', '[data-author="assistant"]',
+    '[data-testid="assistant-message"]', '[data-testid="model-response"]',
+    // Claude
+    '.font-claude-response', '.font-claude-message',
+    // Gemini
+    'model-response',
+    // DeepSeek
+    '.ds-markdown',
+    // Microsoft Copilot
+    '[data-content="ai-message"]',
+    'ms-model-response'
+  ].join(',');
+  const USER_SELECTOR = [
+    '[data-content-search-unit-key$=":user"]', '[data-chatgpt-search-unit-key$=":user"]', '[data-user-message-bubble="true"]',
+    '[data-message-author-role="user"]', '[data-message-role="user"]', '[data-role="user"]',
+    '[data-testid="user-message"]', 'user-query', '[data-content="user-message"]'
+  ].join(',');
+  const STREAMING_SELECTOR = '[data-is-streaming="true"], [data-streaming="true"], [aria-busy="true"]';
+  const STOP_BUTTON_SELECTOR = [
+    'button[aria-label="Stop generating"]', 'button[aria-label="Stop response"]',
+    'button[aria-label="Stop generating response"]', 'button[aria-label="Stop streaming"]',
+    'button[aria-label="Stop answering"]', 'button[aria-label="Stop"]',
+    'button[data-testid="stop-button"]'
+  ].join(',');
+  const excludedNode = node => !!node?.closest?.(EXCLUDED_UI);
+
   function detectLatestReply(doc = document) {
-    const excluded = node => !!node.closest('#prompt-fs, [hidden], [aria-hidden="true"]');
+    const excluded = excludedNode;
     const studioTurns = [...doc.querySelectorAll('ms-chat-turn')].filter(node => !excluded(node));
     if (studioTurns.length) {
       const modelTurns = studioTurns.filter(turn =>
@@ -25,36 +58,13 @@
       return latest;
     }
     // Other providers require explicit assistant identity, never generic PRE/CODE.
-    const selector = [
-      // ChatGPT's 2026 layout (no data-message-author-role): each message is a
-      // unit whose key ends in its role, e.g. "...:1:assistant".
-      '[data-content-search-unit-key$=":assistant"]', '[data-chatgpt-search-unit-key$=":assistant"]',
-      // ChatGPT before late 2026, and sites using the same convention
-      '[data-message-author-role="assistant"]', '[data-message-role="assistant"]',
-      '[data-role="assistant"]', '[data-role="model"]', '[data-author="assistant"]',
-      '[data-testid="assistant-message"]', '[data-testid="model-response"]',
-      // Claude
-      '.font-claude-response', '.font-claude-message',
-      // Gemini
-      'model-response',
-      // DeepSeek
-      '.ds-markdown',
-      // Microsoft Copilot
-      '[data-content="ai-message"]',
-      'ms-model-response'
-    ].join(',');
-    const userSelector = [
-      '[data-content-search-unit-key$=":user"]', '[data-chatgpt-search-unit-key$=":user"]', '[data-user-message-bubble="true"]',
-      '[data-message-author-role="user"]', '[data-message-role="user"]', '[data-role="user"]',
-      '[data-testid="user-message"]', 'user-query', '[data-content="user-message"]'
-    ].join(',');
-    let candidates = [...doc.querySelectorAll(selector)].filter(node => !excluded(node) && !node.closest(userSelector));
+    let candidates = [...doc.querySelectorAll(ASSISTANT_SELECTOR)].filter(node => !excluded(node) && !node.closest(USER_SELECTOR));
     // A provider may nest assistant markers inside one message; use that message once.
     candidates = candidates.filter(node => !candidates.some(parent => parent !== node && parent.contains(node)));
     if (!candidates.length) throw Error('Cannot identify the AI reply on this page. Select the reply on the page and use Read selection in More tools, or paste it there.');
     const latest = candidates.at(-1);
     // If you have sent a newer message, its reply has not arrived yet; never apply the older one.
-    const newerPrompt = [...doc.querySelectorAll(userSelector)].some(node =>
+    const newerPrompt = [...doc.querySelectorAll(USER_SELECTOR)].some(node =>
       !excluded(node) && !latest.contains(node) && !node.contains(latest) &&
       (latest.compareDocumentPosition(node) & 4));
     if (newerPrompt) throw Error('The newest message is your prompt. Wait for the new AI reply before applying.');
@@ -62,14 +72,65 @@
     return latest;
   }
 
+  function isGenerating(doc = document, scope = null) {
+    if (scope) {
+      if (scope.matches?.(STREAMING_SELECTOR) || scope.querySelector?.(STREAMING_SELECTOR)) return true;
+    } else if ([...(doc?.querySelectorAll?.(STREAMING_SELECTOR) || [])].some(node => !excludedNode(node))) {
+      return true;
+    }
+    const isVisibleStop = button =>
+      !button.hidden && !excludedNode(button) && (!button.getClientRects || button.getClientRects().length > 0);
+    if ([...(doc?.querySelectorAll?.(STOP_BUTTON_SELECTOR) || [])].some(isVisibleStop)) return true;
+    const isStopButtonLabel = btn => {
+      const aria = (btn.getAttribute?.('aria-label') || '').trim();
+      if (/\bstop\b/i.test(aria) && !/stop\s+sequence/i.test(aria)) return true;
+      const cls = String(btn.className ?? btn.getAttribute?.('class') ?? '');
+      if (/\b(?:stoppable|running)\b/i.test(cls)) return true;
+      if (btn.querySelector?.('mat-progress-spinner, [role="progressbar"]')) return true;
+      const rawText = (btn.innerText || btn.textContent || '').trim();
+      if (!rawText || /stop\s+sequence/i.test(rawText)) return false;
+      const lines = rawText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      if (lines.some(line => /^stop(?:\s+(?:generating|response|streaming|answering))?$/i.test(line)) ||
+        /(?:^|\s)stop$/i.test(rawText)) return true;
+      // Handle inline Angular Material icon + label concatenation like "progress_activityStop".
+      if (/(?:progress_activity|stop_circle)stop$/i.test(rawText.replace(/\s+/g, ''))) return true;
+      for (const child of btn.querySelectorAll?.('span, div, mat-icon') || []) {
+        const t = (child.innerText || child.textContent || '').trim();
+        if (/^(?:stop(?:\s+(?:generating|response|streaming|answering))?|progress_activity|stop_circle)$/i.test(t)) return true;
+      }
+      return false;
+    };
+    for (const runBtn of doc?.querySelectorAll?.('ms-run-button') || []) {
+      if (excludedNode(runBtn)) continue;
+      for (const btn of [runBtn, ...(runBtn.shadowRoot ? runBtn.shadowRoot.querySelectorAll('button') : runBtn.querySelectorAll('button'))]) {
+        if (isStopButtonLabel(btn) && isVisibleStop(btn)) return true;
+      }
+    }
+    for (const btn of doc?.querySelectorAll?.('button') || []) {
+      if (btn.closest?.('ms-chat-turn') || !isVisibleStop(btn)) continue;
+      if (isStopButtonLabel(btn)) return true;
+    }
+    if (scope) {
+      const spinners = [...(scope.querySelectorAll?.('mat-progress-spinner, [role="progressbar"], .thinking-indicator') || [])];
+      if (spinners.some(isVisibleStop)) return true;
+      for (const el of scope.querySelectorAll?.('span, div, p, button') || []) {
+        if (excludedNode(el) || el.closest?.('pre, code') || el.closest?.(THOUGHT_SELECTOR)) continue;
+        if (el.children && el.children.length > 0) continue;
+        if (!isVisibleStop(el)) continue;
+        const txt = (el.innerText || el.textContent || '').trim();
+        if (/^(?:still\s+generating|thinking)(?:\.{3}|…)?$/i.test(txt)) return true;
+      }
+      const scopeText = (scope.innerText || scope.textContent || '').trim();
+      const withoutModelHeader = scopeText.replace(/^model\s*(?:[·•]\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?\s*/i, '').trim();
+      if (/^(?:thinking|thought)(?:\.{3}|…)?(?:\s+\d{1,2}:\d{2}\s*(?:AM|PM)?(?:\s*[·•]\s*[\d.]+s)?)?$/i.test(withoutModelHeader)) return true;
+    }
+    return false;
+  }
+
   function assertReplyFinished(scope, doc = scope.ownerDocument) {
-    const streaming = '[data-is-streaming="true"], [data-streaming="true"], [aria-busy="true"]';
-    if (scope.matches(streaming) || scope.querySelector(streaming)) {
+    if (isGenerating(doc, scope)) {
       throw Error('The AI reply is still generating. Wait until it finishes, then apply again.');
     }
-    const stop = [...doc.querySelectorAll('button[aria-label="Stop generating"], button[aria-label="Stop response"], button[aria-label="Stop generating response"], button[aria-label="Stop streaming"], button[aria-label="Stop answering"], button[data-testid="stop-button"]')]
-      .find(button => !button.hidden && button.getClientRects().length);
-    if (stop) throw Error('The AI reply is still generating. Wait until it finishes, then apply again.');
   }
 
   function filesFromReply(scope, { parse, headerPath, validateFiles, inventoryPaths = [] }) {
@@ -196,5 +257,252 @@
     if (/^\s*(?:<!doctype\s+html|<html(?:\s|>))/i.test(content)) return 'html';
     return '';
   }
-  Object.assign(promptFs, { detectLatestReply, assertReplyFinished, filesFromReply });
+  function parseTokenNumber(raw) {
+    if (raw === null || raw === undefined) return null;
+    const text = String(raw).trim();
+    if (!text) return null;
+    const match = text.match(/^(\d+(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*([km])?$/i);
+    if (!match) return null;
+    const num = Number(match[1].replace(/,/g, ''));
+    if (!Number.isFinite(num) || num < 0) return null;
+    const suffix = (match[2] || '').toLowerCase();
+    const mult = suffix === 'm' ? 1_000_000 : suffix === 'k' ? 1_000 : 1;
+    return Math.round(num * mult);
+  }
+
+  const EXCLUDED_TOKEN_CONTAINERS = [
+    EXCLUDED_UI,
+    'ms-chat-turn', '.chat-turn-container', '.model-prompt-container',
+    'pre', 'code', 'ms-code-block', '[data-testid="code-block"]', '.cm-editor',
+    'textarea', 'input', '[contenteditable="true"]', '[contenteditable="plaintext-only"]',
+    'script', 'style',
+    ASSISTANT_SELECTOR, USER_SELECTOR
+  ].join(',');
+
+  function isElementVisible(node, allowContainerWithShadow = false) {
+    if (!node || node.hidden || node.getAttribute?.('aria-hidden') === 'true') return false;
+    let display = '';
+    if (typeof getComputedStyle === 'function') {
+      const style = getComputedStyle(node);
+      if (style) {
+        display = style.display || '';
+        if (display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      }
+    }
+    if (display === 'contents' || (allowContainerWithShadow && node.shadowRoot)) return true;
+    return !node.getClientRects || node.getClientRects().length > 0;
+  }
+
+  function collectNonExcludedElements(doc) {
+    const elements = [];
+    const seen = new Set();
+    const visit = node => {
+      if (!node || seen.has(node)) return;
+      seen.add(node);
+      const isEl = node.nodeType === 1;
+      if (isEl && (node.matches?.(EXCLUDED_TOKEN_CONTAINERS) || node.closest?.(EXCLUDED_TOKEN_CONTAINERS))) return;
+      if (isEl) elements.push(node);
+      if (node.shadowRoot) visit(node.shadowRoot);
+      for (const child of node.children || []) visit(child);
+    };
+    const root = (doc?.documentElement?.children?.length ? doc.documentElement : null) || doc?.body || doc;
+    visit(root);
+    return elements;
+  }
+
+  function matchTokenPair(text, minLimit) {
+    if (!text) return null;
+    const match = String(text).match(/(\d+(?:,\d{3})*(?:\.\d+)?\s*[km]?)\s*(?:\/|of)\s*(\d+(?:,\d{3})*(?:\.\d+)?\s*[km]?)/i);
+    if (!match) return null;
+    const used = parseTokenNumber(match[1]);
+    const limit = parseTokenNumber(match[2]);
+    if (used === null || limit === null || limit < minLimit || used < 0 || used > limit * 1.5) return null;
+    return { used, limit, source: 'page' };
+  }
+
+  function matchSingleTokenCount(text, defaultLimit = 1_000_000) {
+    if (!text) return null;
+    const trimmed = String(text).replace(/\s+/g, ' ').trim();
+    if (!trimmed || trimmed.length > 64) return null;
+    if (trimmed.split(' ').length > 6) return null;
+    if (/\b(?:beyond|up to|max|limit|output|length)\b/i.test(trimmed)) return null;
+    const match = trimmed.match(/(?:^|[\s:])(\d+(?:,\d{3})*(?:\.\d+)?(?:\s*[km])?)\s+tokens?\b/i);
+    if (!match) return null;
+    const used = parseTokenNumber(match[1]);
+    if (used === null || used < 0 || used > defaultLimit * 5) return null;
+    return { used, limit: defaultLimit, source: 'page' };
+  }
+
+  function readTokenUsage(doc = document) {
+    const elements = collectNonExcludedElements(doc);
+    let singleCandidate = null;
+    // Priority 1: explicit AI Studio & generic token counter elements (light + shadow DOM).
+    for (const el of elements) {
+      const testId = el.getAttribute?.('data-testid') || '';
+      const aria = el.getAttribute?.('aria-label') || '';
+      if (/\b(?:max|output|limit|length)\b/i.test(`${testId} ${aria}`)) continue;
+      const isTokenEl = el.matches?.('ms-token-count, .v3-token-count-value') ||
+        /token/i.test(testId) || /token/i.test(aria);
+      if (!isTokenEl || !isElementVisible(el, true)) continue;
+      for (const candidate of [el.innerText, el.textContent, aria, el.getAttribute?.('title')]) {
+        const parsed = matchTokenPair(candidate, 1000);
+        if (parsed) return parsed;
+        if (!singleCandidate) singleCandidate = matchSingleTokenCount(candidate);
+      }
+    }
+    if (singleCandidate) return singleCandidate;
+    // Priority 2: visible toolbar/header/status elements outside chat turns & code blocks.
+    const uiLandmark = el => {
+      const tag = el.tagName || '';
+      if (tag === 'HEADER' || tag === 'FOOTER') return true;
+      const role = (el.getAttribute?.('role') || '').toLowerCase();
+      if (role === 'toolbar' || role === 'status' || role === 'banner') return true;
+      const meta = `${el.className ?? el.getAttribute?.('class') ?? ''} ${el.id ?? ''}`;
+      if (/toolbar|header|status|token|quota|context/i.test(meta)) return true;
+      return !!el.closest?.('header, footer, [role="toolbar"], [role="status"], [role="banner"]');
+    };
+    for (const el of elements) {
+      if (!uiLandmark(el) || !isElementVisible(el, false)) continue;
+      const text = (el.innerText || el.textContent || '').trim();
+      if (!text || text.length > 160) continue;
+      const parsed = matchTokenPair(text, 100_000);
+      if (parsed) return parsed;
+      if (!singleCandidate) singleCandidate = matchSingleTokenCount(text);
+    }
+    // Priority 3: visible short standalone ratio or "<num> tokens" badge outside excluded containers.
+    for (const el of elements) {
+      const elChildren = [...(el.children || [])].filter(c => c && c.nodeType === 1);
+      if (elChildren.length > 4 || !isElementVisible(el, false)) continue;
+      const text = (el.innerText || el.textContent || '').trim();
+      if (!text || text.length > 64) continue;
+      if (/^(?:tokens?\s*:?\s*)?\d[\d,.]*(?:\s*[km])?\s*(?:\/|of)\s*\d[\d,.]*(?:\s*[km])?(?:\s*tokens?)?$/i.test(text)) {
+        const parsed = matchTokenPair(text, 100_000);
+        if (parsed) return parsed;
+      }
+      if (!singleCandidate) singleCandidate = matchSingleTokenCount(text);
+    }
+    return singleCandidate;
+  }
+
+  function stripProjectBlocks(text) {
+    const lines = String(text).replace(/\r\n/g, '\n').split('\n');
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (/^\s*PROJECT TREE:\s*$/i.test(line)) {
+        while (i + 1 < lines.length && lines[i + 1].trim() && !/^\s*PROJECT FILES:\s*$/i.test(lines[i + 1])) i++;
+        continue;
+      }
+      if (/^\s*PROJECT FILES:\s*$/i.test(line)) {
+        while (i + 1 < lines.length) {
+          const next = lines[i + 1];
+          if (!next.trim()) { i++; continue; }
+          const fence = next.match(/^\s*(`{3,}|~{3,})[^`~]*$/);
+          if (!fence) break;
+          const marker = fence[1];
+          const closeRe = new RegExp('^\\s*' + marker[0] + '{' + marker.length + ',}\\s*$');
+          i++;
+          while (++i < lines.length && !closeRe.test(lines[i])) {}
+        }
+        continue;
+      }
+      out.push(line);
+    }
+    return out.join('\n').trim();
+  }
+
+  function extractOriginalTask(doc = document) {
+    const studioTurns = [...(doc?.querySelectorAll?.('ms-chat-turn') || [])].filter(node => !excludedNode(node));
+    let firstUser = null;
+    if (studioTurns.length) {
+      const turn = studioTurns.find(t =>
+        t.querySelector('.chat-turn-container.user') ||
+        t.matches('[data-role="user"], [data-message-role="user"]'));
+      if (turn) firstUser = turn.querySelector('.chat-turn-container.user') || turn;
+    } else {
+      firstUser = [...(doc?.querySelectorAll?.(USER_SELECTOR) || [])].find(node => !excludedNode(node)) || null;
+    }
+    if (!firstUser) return '';
+    const raw = String(firstUser.innerText || firstUser.textContent || '');
+    const taskIndex = raw.lastIndexOf('MY TASK:');
+    if (taskIndex !== -1) return raw.slice(taskIndex + 'MY TASK:'.length).trim().slice(0, 2000);
+    return stripProjectBlocks(raw).slice(0, 2000);
+  }
+
+  const extractLatestReplyText = scope => String(scope?.innerText || scope?.textContent || '').trim();
+
+  const THOUGHT_SELECTOR = 'ms-thought-chunk, .thought-container, .thinking-container, [data-testid="thought-chunk"]';
+  const BLOCK_TAGS = new Set(['DIV', 'P', 'LI', 'BR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE', 'TR']);
+  function extractRequestText(scope) {
+    if (!scope) return '';
+    if (!scope.querySelector?.(`${THOUGHT_SELECTOR}, pre, ms-code-block`)) {
+      return extractLatestReplyText(scope);
+    }
+    const onlyReqs = promptFs.onlyRequests || (() => false);
+    const parts = [];
+    const walk = node => {
+      if (!node) return;
+      if (typeof node === 'string') { parts.push(node); return; }
+      if (node.nodeType === 3) { parts.push(node.nodeValue ?? node.textContent ?? ''); return; }
+      if (node.nodeType !== 1) return;
+      if (excludedNode(node) || node.matches?.(THOUGHT_SELECTOR)) return;
+      if (node.matches?.('pre, ms-code-block')) {
+        const blockText = (node.innerText || node.textContent || '').trim();
+        if (blockText && onlyReqs(blockText)) parts.push('\n', blockText, '\n');
+        return;
+      }
+      const tag = node.tagName || '';
+      if (tag === 'BR') { parts.push('\n'); return; }
+      const isBlock = BLOCK_TAGS.has(tag);
+      if (isBlock) parts.push('\n');
+      const kids = node.childNodes?.length ? node.childNodes : node.children;
+      if (kids?.length) {
+        for (const child of kids) walk(child);
+      } else if (node.textContent) {
+        parts.push(node.textContent);
+      }
+      if (isBlock) parts.push('\n');
+    };
+    walk(scope);
+    return parts.join('').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  function detectReplyError(scope) {
+    if (!scope) return '';
+    const errEl = scope.querySelector?.('ms-error-chunk, .error-message, [role="alert"]');
+    if (errEl && !excludedNode(errEl) && !errEl.closest?.('pre, code')) {
+      const msg = (errEl.innerText || errEl.textContent || '').replace(/\s+/g, ' ').trim();
+      if (msg) return msg.slice(0, 160);
+    }
+    const raw = extractLatestReplyText(scope);
+    const body = raw.replace(/^model\s*(?:[·•]\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?\s*/i, '').trim();
+    if (body && body.length <= 300 && /^(?:an internal error has occurred|something went wrong|rate limit exceeded|quota exceeded|resource exhausted|failed to generate|model overloaded|the model is overloaded|network error|request failed|content blocked|response blocked)/i.test(body)) {
+      return body.replace(/\s+/g, ' ').slice(0, 160);
+    }
+    return '';
+  }
+
+  function estimateChatTokens(doc = document) {
+    const studioTurns = [...(doc?.querySelectorAll?.('ms-chat-turn') || [])].filter(node => !excludedNode(node));
+    let turns;
+    if (studioTurns.length) {
+      turns = studioTurns;
+    } else {
+      const all = [...(doc?.querySelectorAll?.(`${USER_SELECTOR},${ASSISTANT_SELECTOR}`) || [])].filter(node => !excludedNode(node));
+      turns = all.filter(node => !all.some(parent => parent !== node && parent.contains(node)));
+    }
+    let totalChars = 0;
+    for (const turn of turns) {
+      if (turn.hidden || (turn.getClientRects && !turn.getClientRects().length)) continue;
+      totalChars += (turn.innerText || turn.textContent || '').length;
+    }
+    return Math.ceil(totalChars / 4);
+  }
+
+  Object.assign(promptFs, {
+    detectLatestReply, assertReplyFinished, filesFromReply,
+    parseTokenNumber, readTokenUsage, extractOriginalTask,
+    extractLatestReplyText, extractRequestText, detectReplyError,
+    estimateChatTokens, isGenerating
+  });
 })();

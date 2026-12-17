@@ -6,6 +6,7 @@
   "license": "MIT",
   "scripts": {
     "test": "node --test",
+    "pxpipe-bridge": "node scripts/pxpipe-bridge.cjs",
     "package": "git archive --format=zip --output=prompt-fs.zip HEAD -- manifest.json service-worker.js sidepanel.html src \"icons/*.png\" LICENSE"
   },
   "engines": {

@@ -28,9 +28,19 @@ class Element {
     this.value = ''; this.disabled = false; this.checked = false; this._text = '';
     this.listeners = {};
   }
-  setAttribute(k, v) { this.attributes[k] = String(v); if (k === 'id') this.id = String(v); if (k === 'type') this.type = String(v); }
+  setAttribute(k, v) {
+    this.attributes[k] = String(v);
+    if (k === 'id') this.id = String(v);
+    if (k === 'type') this.type = String(v);
+    if (k === 'hidden') this.hidden = true;
+    if (k === 'disabled') this.disabled = true;
+  }
   getAttribute(k) { return this.attributes[k] ?? null; }
-  removeAttribute(k) { delete this.attributes[k]; }
+  removeAttribute(k) {
+    delete this.attributes[k];
+    if (k === 'hidden') this.hidden = false;
+    if (k === 'disabled') this.disabled = false;
+  }
   append(...children) { for (let child of children) { if (child == null) continue; if (typeof child === 'string') child = this.doc.createTextNode(child); child.parentNode = this; this.children.push(child); } }
   appendChild(c) { this.append(c); return c; }
   replaceChildren(...children) { this.children.forEach(c => c.parentNode = null); this.children = []; this._text = ''; this.append(...children); }
@@ -38,6 +48,17 @@ class Element {
   attachShadow() { this.shadowRoot = new Element('shadow-root', this.doc); this.shadowRoot.host = this; return this.shadowRoot; }
   set textContent(v) { this._text = String(v ?? ''); this.children = []; }
   get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
+  get ownerDocument() { return this.doc; }
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur === this.doc?.body || cur === this.doc?.documentElement) return true;
+      cur = cur.parentNode || cur.host;
+    }
+    return false;
+  }
+  get innerText() { return this.textContent; }
+  set innerText(v) { this.textContent = v; }
   get parentElement() { return this.parentNode; }
   set innerHTML(value) {
     this.replaceChildren();
@@ -47,21 +68,82 @@ class Element {
   getElementById(id) { return this.walk().find(e => e.id === id) || null; }
   walk() { return this.children.flatMap(c => [c, ...c.walk()]); }
   matches(selector) {
-    selector = selector.trim();
-    if (selector === 'pre code') return this.tagName === 'CODE' && this.parentNode?.tagName === 'PRE';
-    if (selector.startsWith('#')) return this.id === selector.slice(1);
-    // Simple selectors: tag, .class and [attr], [attr=v], [attr^=v], [attr$=v], combined.
-    const simple = selector.match(/^([a-z][\w-]*)?((?:\.[\w-]+|\[[\w-]+(?:[\^$*]?=(?:"[^"]*"|[\w-]+))?\])*)$/i);
-    if (!simple || this.nodeType !== 1) return false;
-    if (simple[1] && this.tagName.toLowerCase() !== simple[1].toLowerCase()) return false;
-    const classes = String(this.className ?? this.attributes.class ?? '').split(/\s+/);
-    for (const [, cls, name, op, value] of simple[2].matchAll(/\.([\w-]+)|\[([\w-]+)(?:([\^$*]?=)"?([^"\]]*)"?)?\]/g)) {
-      if (cls) { if (!classes.includes(cls)) return false; continue; }
-      const actual = name === 'type' ? this.type ?? this.attributes.type : this.attributes[name];
-      if (actual == null) return false;
-      if (op === '=' && actual !== value || op === '^=' && !actual.startsWith(value) || op === '$=' && !actual.endsWith(value) || op === '*=' && !actual.includes(value)) return false;
-    }
-    return true;
+    const splitTopLevel = (str, sep) => {
+      const parts = [];
+      let cur = '', quote = null, bracket = 0;
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        if (quote) { cur += ch; if (ch === quote && str[i - 1] !== '\\') quote = null; continue; }
+        if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+        if (ch === '[') { bracket++; cur += ch; continue; }
+        if (ch === ']' && bracket > 0) { bracket--; cur += ch; continue; }
+        if (!bracket && ch === sep) { if (cur.trim()) parts.push(cur.trim()); cur = ''; continue; }
+        cur += ch;
+      }
+      if (cur.trim()) parts.push(cur.trim());
+      return parts;
+    };
+    const matchCompound = (el, compound) => {
+      if (!el || el.nodeType !== 1 || el.tagName === 'SHADOW-ROOT') return false;
+      const simple = compound.match(/^(\*|[a-z][\w-]*)?((?:#[\w-]+|\.[\w-]+|\[[\w-]+(?:[\^$*~|]?=(?:"[^"]*"|'[^']*'|[^\s\]]+)(?:\s+[is])?)?\])*)$/i);
+      if (!simple) return false;
+      if (simple[1] && simple[1] !== '*' && el.tagName.toLowerCase() !== simple[1].toLowerCase()) return false;
+      const classes = String(el.className ?? el.attributes.class ?? '').split(/\s+/).filter(Boolean);
+      for (const [, id, cls, name, op, dq, sq, uq, flag] of simple[2].matchAll(/#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:([\^$*~|]?=)(?:"([^"]*)"|'([^']*)'|([^\s\]]+))(?:\s+([is]))?)?\]/gi)) {
+        if (id) { if ((el.id ?? el.attributes.id) !== id) return false; continue; }
+        if (cls) { if (!classes.includes(cls)) return false; continue; }
+        let actual;
+        if (name === 'type') actual = el.type ?? el.attributes.type;
+        else if (name === 'id') actual = el.id ?? el.attributes.id;
+        else if (name === 'hidden') actual = el.hidden === true ? '' : el.hidden === false ? null : el.attributes.hidden;
+        else if (name === 'disabled') actual = el.disabled === true ? '' : el.attributes.disabled;
+        else actual = el.attributes[name];
+        if (actual == null) return false;
+        if (!op) continue;
+        let a = String(actual), v = dq ?? sq ?? uq ?? '';
+        if (flag?.toLowerCase() === 'i') { a = a.toLowerCase(); v = v.toLowerCase(); }
+        if (op === '=' && a !== v || op === '^=' && !a.startsWith(v) || op === '$=' && !a.endsWith(v) || op === '*=' && !a.includes(v)
+          || op === '~=' && !a.trim().split(/\s+/).includes(v) || op === '|=' && a !== v && !a.startsWith(v + '-')) return false;
+      }
+      return true;
+    };
+    const tokenizeChain = sel => {
+      const tokens = [];
+      let cur = '', quote = null, bracket = 0, pendingSpace = false;
+      for (let i = 0; i < sel.length; i++) {
+        const ch = sel[i];
+        if (quote) { cur += ch; if (ch === quote && sel[i - 1] !== '\\') quote = null; continue; }
+        if (ch === '"' || ch === "'") { if (pendingSpace && cur) { tokens.push(cur, ' '); cur = ''; } pendingSpace = false; quote = ch; cur += ch; continue; }
+        if (ch === '[') { if (pendingSpace && cur) { tokens.push(cur, ' '); cur = ''; } pendingSpace = false; bracket++; cur += ch; continue; }
+        if (ch === ']' && bracket > 0) { bracket--; cur += ch; continue; }
+        if (!bracket && ch === '>') { if (cur) { tokens.push(cur); cur = ''; } tokens.push('>'); pendingSpace = false; continue; }
+        if (!bracket && /\s/.test(ch)) { if (cur) pendingSpace = true; continue; }
+        if (pendingSpace) {
+          if (cur && tokens.at(-1) !== '>') tokens.push(cur, ' ');
+          else if (cur) tokens.push(cur);
+          cur = ''; pendingSpace = false;
+        }
+        cur += ch;
+      }
+      if (cur) tokens.push(cur);
+      return tokens;
+    };
+    const matchChain = (el, tokens, idx) => {
+      if (!matchCompound(el, tokens[idx])) return false;
+      if (idx === 0) return true;
+      const comb = tokens[idx - 1];
+      if (comb === '>') return matchChain(el.parentNode, tokens, idx - 2);
+      let p = el.parentNode;
+      while (p) {
+        if (matchChain(p, tokens, idx - 2)) return true;
+        p = p.parentNode;
+      }
+      return false;
+    };
+    return splitTopLevel(selector.trim(), ',').some(sel => {
+      const tokens = tokenizeChain(sel);
+      return tokens.length > 0 && matchChain(this, tokens, tokens.length - 1);
+    });
   }
   compareDocumentPosition(other) {
     let top = this; while (top.parentNode) top = top.parentNode;
@@ -70,13 +152,17 @@ class Element {
   }
   getClientRects() { return this.hidden ? [] : [{}]; }
   get previousElementSibling() { const list = this.parentNode?.children.filter(c => c.nodeType === 1) || []; return list[list.indexOf(this) - 1] || null; }
-  querySelectorAll(selector) { const selectors = selector.split(','); return this.walk().filter(e => selectors.some(s => e.matches(s))); }
+  querySelectorAll(selector) {
+    const out = [];
+    for (const e of this.walk()) if (e.matches(selector)) out.push(e);
+    return out;
+  }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   closest(selector) { let e = this; while (e) { if (e.matches(selector)) return e; e = e.parentNode; } return null; }
   contains(other) { return other === this || this.walk().includes(other); }
   addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
   removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter(f => f !== fn); }
-  dispatchEvent(event) { event.target ??= this; for (const f of this.listeners[event.type] || []) f(event); this['on' + event.type]?.(event); return true; }
+  dispatchEvent(event) { event.target ??= this; for (const f of this.listeners[event.type] || []) f(event); this['on' + event.type]?.(event); return !event.defaultPrevented; }
   click() { this.doc.clicked.push(this); return this.onclick?.({ target: this, preventDefault() {}, stopPropagation() {} }); }
   focus() { this.doc.activeElement = this; }
   scrollIntoView() {}
@@ -597,6 +683,835 @@ test('rollback preserves external edits made while another write failed', async 
   await h.link(dir); await h.preview([{ path: 'a.js', content: 'a-after' }, { path: 'b.js', content: 'b-after' }]); await h.click('apply');
   assert.equal(dir.shared.files.get('a.js'), 'external-edit-during-apply'); assert.match(h.status(), /recovery|changed|differs|conflict/i);
   await h.click('export'); assert.ok((await h.blobs.at(-1).text()).includes('a-before'));
+});
+
+test('scan handles multi-MB repos and ~250 KB source files while keeping 2 MB send guard', async () => {
+  const big = 'x\n'.repeat(120_000); // 240 KB, above old 200 KB cap
+  const files = {};
+  for (let i = 0; i < 10; i++) files[`release/chunk_${i}.json`] = '0'.repeat(240_000);
+  files['src/engine.py'] = big + 'def target():\n    return 1\n';
+  const h = harness(), dir = new Directory('repo', files);
+  await h.link(dir);
+  const rows = h.get('files').children;
+  assert.equal(rows.length, 11);
+  const targetRow = rows.find(row => row.textContent.includes('src/engine.py'));
+  assert.ok(targetRow, 'src/engine.py should still be indexed after > 2 MB of release files');
+  targetRow.children[0].children[0].checked = true;
+  await h.click('copy');
+  assert.match(h.clipboards.at(-1), /def target\(\):/);
+  // Apply a SEARCH/REPLACE edit to the 240 KB file.
+  h.get('source').value = '```python\nFILE: src/engine.py\n<<<<<<< SEARCH\ndef target():\n    return 1\n=======\ndef target():\n    return 2\n>>>>>>> REPLACE\n```';
+  await h.click('preview');
+  for (const box of h.get('changes').querySelectorAll('input')) if (!box.disabled) box.checked = true;
+  await h.click('apply');
+  assert.match(dir.shared.files.get('src/engine.py'), /return 2/);
+  // Rescan, then verify selecting > 2 MB at once is still blocked at send time.
+  await h.click('scan');
+  await h.click('select-all');
+  await h.click('copy');
+  assert.match(h.status(), /exceeds 2 MB/);
+});
+
+function agentHarness({ url = 'https://aistudio.google.com/prompts/test', build } = {}) {
+  const doc = {
+    clicked: [], queries: [], activeElement: null, listeners: {},
+    createElement(tag) { return tag.toLowerCase() === 'textarea' ? new HTMLTextAreaElement(doc) : new Element(tag, doc); },
+    createTextNode(t) { const e = new Element('#text', doc); e.textContent = t; return e; },
+    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+    removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter(f => f !== fn); }
+  };
+  class HTMLTextAreaElement extends Element {
+    constructor(d) { super('textarea', d); delete this.value; this.maxLength = -1; }
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+  }
+  Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
+    get() { return this._taValue ?? ''; },
+    set(v) { this._taValue = String(v ?? ''); },
+    configurable: true
+  });
+  doc.documentElement = new Element('html', doc);
+  doc.body = new Element('body', doc);
+  doc.documentElement.append(doc.body);
+  doc.getElementById = id => doc.documentElement.getElementById(id);
+  doc.querySelectorAll = selector => { doc.queries.push(selector); return doc.documentElement.querySelectorAll(selector); };
+  doc.querySelector = selector => doc.querySelectorAll(selector)[0] || null;
+  doc.createRange = () => ({ node: null, selectNodeContents(n) { this.node = n; }, collapse() {} });
+  const el = (tag, attrs = {}, ...kids) => {
+    const e = doc.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'class') e.className = v;
+      else if (k === 'value') e.value = v;
+      else if (k === 'disabled') e.disabled = !!v;
+      else e.setAttribute(k, v);
+    }
+    e.append(...kids);
+    return e;
+  };
+  build?.(doc.body, el, doc);
+  let agentListener = null;
+  const parsedUrl = new URL(url);
+  class Event { constructor(type, attrs) { this.type = type; this.defaultPrevented = false; Object.assign(this, attrs); } preventDefault() { this.defaultPrevented = true; } stopPropagation() {} stopImmediatePropagation() {} }
+  class InputEvent extends Event {}
+  class KeyboardEvent extends Event {}
+  const context = {
+    document: doc,
+    window: { getSelection: () => ({ removeAllRanges() {}, addRange() {}, isCollapsed: true, toString: () => '' }) },
+    location: { hostname: parsedUrl.hostname, href: parsedUrl.href },
+    chrome: { runtime: { id: 'test', onMessage: { addListener(fn) { agentListener = fn; } } } },
+    Element, HTMLTextAreaElement, Event, InputEvent, KeyboardEvent,
+    getComputedStyle: node => ({
+      visibility: node.style?.visibility || 'visible',
+      display: node.style?.display || (node.hidden ? 'none' : 'block'),
+      opacity: node.style?.opacity || '1'
+    }),
+    console, TextEncoder, TextDecoder, Map, Set, WeakMap, JSON, Math, Object, Array, String, Number, Error, Promise,
+    setTimeout, clearTimeout
+  };
+  vm.createContext(context);
+  vm.runInContext(agentScript, context);
+  const send = msg => new Promise(resolve => {
+    assert.ok(agentListener, 'agentListener must be registered');
+    agentListener({ to: 'prompt-fs-agent', ...msg }, { id: 'test' }, res => resolve(JSON.parse(JSON.stringify(res))));
+  });
+  return { doc, el, context, send, promptFs: context.promptFs };
+}
+
+test('VM Element.matches supports *, case-insensitive attribute flags, descendant/child combinators, and comma lists', () => {
+  const h = harness();
+  const root = h.doc.createElement('ms-chat-turn');
+  const container = h.doc.createElement('div'); container.className = 'chat-turn-container model';
+  const wrapper = h.doc.createElement('ms-prompt-input-wrapper');
+  const ta = h.doc.createElement('textarea'); ta.setAttribute('aria-label', 'Type your Prompt here');
+  const badge = h.doc.createElement('span'); badge.id = 'prompt-fs';
+  wrapper.append(ta); container.append(wrapper); root.append(container, badge);
+  h.doc.body.append(root);
+  assert.equal(ta.matches('*'), true);
+  assert.equal(ta.matches('textarea[aria-label*="prompt" i]'), true);
+  assert.equal(ta.matches('textarea[aria-label*="PROMPT" i]'), true);
+  assert.equal(ta.matches('ms-prompt-input-wrapper textarea'), true);
+  assert.equal(ta.matches('ms-chat-turn > .chat-turn-container.model'), false);
+  assert.equal(container.matches('ms-chat-turn > .chat-turn-container.model'), true);
+  assert.equal(badge.matches('#prompt-fs, [hidden], [aria-hidden="true"]'), true);
+  assert.ok(ta.closest('form, ms-prompt-input-wrapper, [data-testid*="composer"]') === wrapper);
+  assert.equal(h.doc.querySelectorAll('*').includes(ta), true);
+});
+
+test('agent sub-harness: fill() enforces rejectNonEmptyDraft unconditionally and autoSend waits for submitChatBox', async () => {
+  let runBtn, ta, clicks = 0, keydowns = [];
+  const a = agentHarness({
+    url: 'https://aistudio.google.com/prompts/test',
+    build(body, el) {
+      runBtn = el('button', { 'aria-label': 'Run', disabled: true }, 'Run');
+      runBtn.onclick = () => { clicks++; };
+      ta = el('textarea', { 'aria-label': 'Prompt input' });
+      ta.addEventListener('keydown', ev => keydowns.push(ev));
+      body.append(
+        el('button', { 'aria-label': 'Feedback' }, 'Thumb'),
+        el('ms-prompt-input-wrapper', {}, ta, el('ms-run-button', {}, runBtn))
+      );
+    }
+  });
+  // Non-empty draft is blocked unconditionally, even if draft already includes prompt.
+  ta.value = 'already has my prompt text';
+  let res = await a.send({ type: 'fill', prompt: 'my prompt', autoSend: true, rejectNonEmptyDraft: true });
+  assert.deepEqual(res, { ok: false, draftBlocked: true });
+  assert.equal(ta.value, 'already has my prompt text');
+  assert.equal(clicks, 0);
+
+  // Manual fill (autoSend: false) appends MY TASK: marker.
+  ta.value = '';
+  res = await a.send({ type: 'fill', prompt: 'INITIAL_CTX', autoSend: false });
+  assert.equal(res.ok, true);
+  assert.match(ta.value, /INITIAL_CTX\n\nMY TASK: $/);
+  assert.equal(clicks, 0);
+
+  // Auto-send skips MY TASK: marker and waits briefly for disabled Run button to enable.
+  ta.value = '';
+  runBtn.disabled = true;
+  setTimeout(() => { runBtn.disabled = false; }, 25);
+  res = await a.send({ type: 'fill', prompt: 'FOLLOWUP_CTX', autoSend: true, rejectNonEmptyDraft: true });
+  assert.equal(res.ok, true);
+  assert.equal(res.sent, true);
+  assert.equal(clicks, 1);
+  assert.doesNotMatch(ta.value, /MY TASK:/);
+
+  // When Run button stays disabled, submitChatBox falls back to Ctrl+Enter keydown on AI Studio.
+  ta.value = '';
+  runBtn.disabled = true;
+  keydowns = [];
+  res = await a.send({ type: 'fill', prompt: 'FALLBACK_CTX', autoSend: true, rejectNonEmptyDraft: true });
+  assert.ok(keydowns.some(k => k.key === 'Enter' && k.ctrlKey === true));
+  assert.ok(res.ok === true || res.sendFailed === true);
+
+  // Windows CRLF line endings normalized to LF by HTML <textarea> must NOT false-fail verification.
+  ta.value = '';
+  runBtn.disabled = false;
+  const origDesc = Object.getOwnPropertyDescriptor(a.context.HTMLTextAreaElement.prototype, 'value');
+  Object.defineProperty(a.context.HTMLTextAreaElement.prototype, 'value', {
+    configurable: true,
+    get() { return origDesc.get.call(this); },
+    set(v) { origDesc.set.call(this, String(v).replace(/\r\n?/g, '\n')); }
+  });
+  try {
+    res = await a.send({ type: 'fill', prompt: 'FILE: win.txt\r\nline1\r\nline2', autoSend: true, rejectNonEmptyDraft: true });
+    assert.deepEqual(res, { ok: true, sent: true });
+    assert.equal(ta.value, 'FILE: win.txt\nline1\nline2');
+    assert.equal(clicks, 2);
+  } finally {
+    Object.defineProperty(a.context.HTMLTextAreaElement.prototype, 'value', origDesc);
+  }
+});
+
+test('agent sub-harness: status handles prose-only replies, newest user turns, and readTokenUsage excludes chat replies', async () => {
+  // 1. Primary AI Studio token selector + prose-only completion + decoy inside chat turn.
+  const a1 = agentHarness({
+    url: 'https://aistudio.google.com/prompts/test',
+    build(body, el) {
+      body.append(
+        el('header', {}, el('ms-token-count', {}, '412,350 / 1,048,576')),
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container user' }, 'PROJECT FILES:\nFILE: a.js\nMY TASK: Audit security')),
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container model' },
+          el('p', {}, 'Audit complete: no issues found. Ignoring 999,999 / 1,000,000 decoy.'))),
+        el('ms-prompt-input-wrapper', {}, el('textarea', { 'aria-label': 'Prompt' }))
+      );
+    }
+  });
+  assert.equal(a1.promptFs.parseTokenNumber('142,350'), 142350);
+  assert.equal(a1.promptFs.parseTokenNumber('1,048,576'), 1048576);
+  assert.equal(a1.promptFs.parseTokenNumber('850k'), 850000);
+  assert.equal(a1.promptFs.parseTokenNumber('1.05M'), 1050000);
+
+  const s1 = await a1.send({ type: 'status', inventoryPaths: ['a.js'] });
+  assert.equal(s1.generating, false);
+  assert.equal(s1.hasReply, true);
+  assert.deepEqual(s1.requests, []);
+  assert.deepEqual(s1.files, []);
+  assert.equal(s1.originalTask, 'Audit security');
+  assert.deepEqual(s1.tokenUsage, { used: 412350, limit: 1048576, source: 'page' });
+  assert.equal(s1.draftNonEmpty, false);
+  assert.ok(s1.replyFingerprint);
+
+  // 2. Fallback scan ignores #prompt-fs, ms-chat-turn, and pre>code decoys; newest user turn sets generating: true.
+  const a2 = agentHarness({
+    url: 'https://aistudio.google.com/prompts/test',
+    build(body, el) {
+      body.append(
+        el('div', { class: 'toolbar' }, el('span', {}, '142,000 / 1,000,000')),
+        el('div', { id: 'prompt-fs' }, '900,000 / 1,000,000'),
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container user' }, 'MY TASK: Check auth')),
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container model' },
+          el('p', {}, '950,000 / 1,000,000'),
+          el('pre', {}, el('code', {}, '980,000 / 1,000,000')))),
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container user' }, 'Follow-up prompt'))
+      );
+    }
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(a2.promptFs.readTokenUsage(a2.doc))), { used: 142000, limit: 1000000, source: 'page' });
+  const s2 = await a2.send({ type: 'status', inventoryPaths: [] });
+  assert.equal(s2.generating, true);
+  assert.equal(s2.hasReply, false);
+  assert.equal(s2.originalTask, 'Check auth');
+  assert.deepEqual(s2.tokenUsage, { used: 142000, limit: 1000000, source: 'page' });
+
+  // 3. No page counter falls back to estimated token usage.
+  const a3 = agentHarness({
+    url: 'https://aistudio.google.com/prompts/test',
+    build(body, el) {
+      body.append(el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container user' }, 'MY TASK: ' + 'x'.repeat(400))));
+    }
+  });
+  const s3 = await a3.send({ type: 'status', inventoryPaths: [] });
+  assert.equal(s3.hasReply, false);
+  assert.equal(s3.tokenUsage.source, 'estimated');
+  assert.ok(s3.tokenUsage.used >= 100);
+
+  // 4. AI Studio top-bar single count ("143,390 tokens") + plain "Stop" button.
+  const a4 = agentHarness({
+    url: 'https://aistudio.google.com/prompts/test',
+    build(body, el) {
+      body.append(
+        el('div', { class: 'top-bar' },
+          el('span', {}, 'Final Bug Hunt Cleanup Pass'),
+          el('span', {}, '143,390 tokens')),
+        el('aside', {},
+          el('button', {}, 'Add stop sequence'),
+          el('p', {}, 'Up to 1,048,576. Responses beyond 65,536 tokens continue automatically in multiple parts.')),
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container user' }, 'MY TASK: Audit')),
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container model' }, 'Thinking...')),
+        el('button', {}, 'Stop')
+      );
+    }
+  });
+  const s4 = await a4.send({ type: 'status', inventoryPaths: [] });
+  assert.deepEqual(s4.tokenUsage, { used: 143390, limit: 1000000, source: 'page' });
+  assert.equal(s4.generating, true);
+
+  // Without the Stop button ("Add stop sequence" alone must NOT trigger generating,
+  // but a Thinking...-only model turn MUST still report generating: true).
+  a4.doc.body.children.pop();
+  const s4Thinking = await a4.send({ type: 'status', inventoryPaths: [] });
+  assert.equal(s4Thinking.generating, true);
+
+  // Once the model outputs actual content (and Stop is gone), generating becomes false.
+  a4.doc.body.children[3].children[0].textContent = 'Audit complete.';
+  const s4Done = await a4.send({ type: 'status', inventoryPaths: [] });
+  assert.equal(s4Done.generating, false);
+  assert.equal(s4Done.hasReply, true);
+
+  // Material icon ligature inside Stop button ("progress_activity\nStop") MUST trigger generating.
+  const matStop = a4.doc.createElement('button');
+  const matIcon = a4.doc.createElement('span');
+  matIcon.setAttribute('class', 'material-symbols-outlined');
+  matIcon.textContent = 'progress_activity';
+  matStop.append(matIcon, '\nStop');
+  a4.doc.body.append(matStop);
+  const s4MatStop = await a4.send({ type: 'status', inventoryPaths: [] });
+  assert.equal(s4MatStop.generating, true);
+
+  // Inline concatenated icon + label ("progress_activityStop" with no space/newline) MUST trigger generating.
+  a4.doc.body.children.pop();
+  const inlineStop = a4.doc.createElement('button');
+  const inlineIcon = a4.doc.createElement('span');
+  inlineIcon.textContent = 'progress_activity';
+  const inlineLabel = a4.doc.createElement('span');
+  inlineLabel.textContent = 'Stop';
+  inlineStop.append(inlineIcon, inlineLabel);
+  a4.doc.body.append(inlineStop);
+  const s4InlineStop = await a4.send({ type: 'status', inventoryPaths: [] });
+  assert.equal(s4InlineStop.generating, true);
+
+  // Model turn with "Model · 12:24 AM\nThought" (header + thought-only, no answer body yet) MUST trigger generating.
+  a4.doc.body.children.pop();
+  a4.doc.body.children[3].children[0].textContent = 'Model · 12:24 AM\nThought';
+  const s4ThoughtOnly = await a4.send({ type: 'status', inventoryPaths: [] });
+  assert.equal(s4ThoughtOnly.generating, true);
+});
+
+const tick = async h => { for (let i = 0; i < 6; i++) await h.settle(); };
+const startAuto = async h => {
+  const toggle = h.get('auto-toggle');
+  toggle.checked = true;
+  await toggle.onchange?.({ target: toggle });
+  await tick(h);
+};
+
+test('auto-serve completes multi-round READ_FILE loop and stages final edits without auto-writing', async () => {
+  const dir = new Directory('project', { 'main.js': 'main\n', 'a.js': 'const a = 1;\n', 'b.js': 'const b = 2;\n' });
+  const h = harness();
+  await h.link(dir);
+  assert.equal(h.get('auto-threshold').value, '850');
+
+  const replies = [
+    { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'r1', requests: ['a.js'], files: [], replyText: 'READ_FILE: a.js', originalTask: 'Fix bug', tokenUsage: { used: 10000, limit: 1000000, source: 'page' }, draftNonEmpty: false },
+    { generating: false, hasReply: true, replyId: 2, replyFingerprint: 'r2', requests: ['b.js'], files: [], replyText: 'READ_FILE: b.js', originalTask: 'Fix bug', tokenUsage: { used: 20000, limit: 1000000, source: 'page' }, draftNonEmpty: false },
+    { generating: false, hasReply: true, replyId: 3, replyFingerprint: 'r3', requests: [], files: [{ path: 'a.js', content: 'const a = 42;\n' }], replyText: 'Done', originalTask: 'Fix bug', tokenUsage: { used: 30000, limit: 1000000, source: 'page' }, draftNonEmpty: false }
+  ];
+  let idx = 0;
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return replies[Math.min(idx, replies.length - 1)];
+    if (msg.type === 'fill') { fills.push(msg); idx++; return { ok: true, sent: true }; }
+    if (msg.type === 'latest') return { files: replies[2].files, requests: [], replyId: 3 };
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  await startAuto(h);
+  assert.equal(fills.length, 1);
+  assert.equal(fills[0].autoSend, true);
+  assert.equal(fills[0].rejectNonEmptyDraft, true);
+  assert.match(fills[0].prompt, /FILE: a\.js/);
+
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(fills.length, 2);
+  assert.match(fills[1].prompt, /FILE: b\.js/);
+
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  // First poll with 0 requests waits for settle confirmation (stays checked).
+  assert.equal(h.get('auto-toggle').checked, true);
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, true);
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, false);
+  assert.equal(h.get('review-pane').hidden, false);
+  assert.equal(dir.shared.files.get('a.js'), 'const a = 1;\n');
+  assert.match(h.get('auto-meta').textContent, /30k|tok/i);
+  await h.click('write');
+  assert.equal(dir.shared.files.get('a.js'), 'const a = 42;\n');
+});
+
+test('auto-serve does not prematurely stop when a streaming reply flushes READ_FILE lines on the next poll', async () => {
+  const dir = new Directory('project', { 'a.js': 'const a = 1;\n' });
+  const h = harness();
+  await h.link(dir);
+  const statuses = [
+    { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'partial1', requests: [], files: [], replyText: 'Requesting Batch 6:', originalTask: 'Audit', tokenUsage: { used: 221982, limit: 1000000, source: 'page' }, draftNonEmpty: false },
+    { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'full1', requests: ['a.js'], files: [], replyText: 'Requesting Batch 6:\nREAD_FILE: a.js', originalTask: 'Audit', tokenUsage: { used: 221982, limit: 1000000, source: 'page' }, draftNonEmpty: false }
+  ];
+  let pollIdx = 0;
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return statuses[Math.min(pollIdx++, statuses.length - 1)];
+    if (msg.type === 'fill') { fills.push(msg); return { ok: true, sent: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  await startAuto(h);
+  // Poll 1 saw partial text with 0 requests -> stays checked, does not stop.
+  assert.equal(h.get('auto-toggle').checked, true);
+  assert.equal(fills.length, 0);
+  // Poll 2 sees the rendered READ_FILE line -> sends a.js and stays checked.
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, true);
+  assert.equal(fills.length, 1);
+  assert.match(fills[0].prompt, /FILE: a\.js/);
+});
+
+test('auto-serve stops cleanly on prose-only completion without staging files', async () => {
+  const dir = new Directory('project', { 'main.js': 'main\n' });
+  const h = harness();
+  await h.link(dir);
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'prose1', requests: [], files: [], replyText: 'Audit passed with zero defects.', originalTask: 'Audit', tokenUsage: { used: 25000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+    if (msg.type === 'fill') { fills.push(msg); return { ok: true, sent: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  await startAuto(h);
+  assert.equal(fills.length, 0);
+  assert.equal(h.get('auto-toggle').checked, true);
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, false);
+  assert.equal(h.get('review-pane').hidden, true);
+  assert.match(h.status(), /complete|stopped requesting/i);
+});
+
+test('auto-serve triggers 1M-token wrap-up and generates fresh-chat handoff prompt including baseline', async () => {
+  const dir = new Directory('project', { 'main.js': 'main()\n', 'a.js': 'a()\n', 'b.js': 'b()\n' });
+  const h = harness();
+  await h.link(dir);
+  // Share main.js initially so baseline includes main.js before auto-serve starts.
+  h.get('files').querySelectorAll('input').find(b => b.attributes['aria-label'] === 'Share main.js').checked = true;
+  await h.click('copy');
+
+  // Verify buildContext unavailable note contract directly.
+  const ctxWithMissing = h.context.promptFs.buildContext({ folder: 'project', files: [{ path: 'a.js', content: 'a()\n' }], followUp: true, unavailable: [{ path: 'ghost.js', reason: 'not in folder' }] });
+  assert.match(ctxWithMissing, /UNAVAILABLE REQUESTED FILES/);
+  assert.match(ctxWithMissing, /ghost\.js \(not in folder\)/);
+
+  const replies = [
+    { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'w1', requests: ['a.js'], files: [], replyText: 'READ_FILE: a.js', originalTask: 'Audit entire repo', tokenUsage: { used: 100000, limit: 1000000, source: 'page' }, draftNonEmpty: false },
+    { generating: false, hasReply: true, replyId: 2, replyFingerprint: 'w2', requests: ['b.js'], files: [], replyText: 'READ_FILE: b.js', originalTask: 'Audit entire repo', tokenUsage: { used: 849950, limit: 1000000, source: 'page' }, draftNonEmpty: false },
+    { generating: false, hasReply: true, replyId: 3, replyFingerprint: 'w3', requests: [], files: [{ path: 'a.js', content: 'aFixed()\n' }], replyText: 'Partial work.\nHANDOFF_STATE:\nCompleted main.js and a.js; next inspect b.js.', originalTask: 'Audit entire repo', tokenUsage: { used: 860000, limit: 1000000, source: 'page' }, draftNonEmpty: false }
+  ];
+  let idx = 0;
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return replies[Math.min(idx, replies.length - 1)];
+    if (msg.type === 'fill') { fills.push(msg); idx++; return { ok: true, sent: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  await startAuto(h);
+  assert.equal(fills.length, 1);
+  assert.match(fills[0].prompt, /FILE: a\.js/);
+
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(fills.length, 2);
+  assert.match(fills[1].prompt, /HANDOFF_STATE:/);
+  assert.doesNotMatch(fills[1].prompt, /FILE: b\.js/);
+  assert.equal(h.get('auto-toggle').checked, true);
+
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, true);
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, false);
+  assert.equal(h.get('review-pane').hidden, false);
+  assert.equal(dir.shared.files.get('a.js'), 'a()\n');
+  assert.equal(h.get('handoff-pane').hidden, false);
+  const handoff = h.get('handoff-prompt').value;
+  assert.match(handoff, /Audit entire repo/);
+  assert.match(handoff, /main\.js/);
+  assert.match(handoff, /a\.js/);
+  assert.match(handoff, /b\.js/);
+  assert.match(handoff, /Completed main\.js and a\.js; next inspect b\.js\./);
+  assert.match(handoff, /READ_FILE:/);
+
+  await h.click('copy-handoff');
+  assert.equal(h.clipboards.at(-1), handoff);
+});
+
+test('auto-threshold initializes to 850 (850k) and respects custom threshold values', async () => {
+  const dir = new Directory('project', { 'a.js': 'x'.repeat(24000) });
+  const h = harness();
+  await h.link(dir);
+  assert.equal(h.get('auto-threshold').value, '850');
+  h.get('auto-threshold').value = '900';
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return { generating: false, hasReply: true, replyId: 1, replyFingerprint: 't1', requests: ['a.js'], files: [], replyText: 'READ_FILE: a.js', originalTask: 'Task', tokenUsage: { used: 848000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+    if (msg.type === 'fill') { fills.push(msg); return { ok: true, sent: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  await startAuto(h);
+  assert.equal(fills.length, 1);
+  assert.match(fills[0].prompt, /FILE: a\.js/);
+  assert.doesNotMatch(fills[0].prompt, /HANDOFF_STATE:/);
+});
+
+test('auto-serve pauses on possible secret and displays requests pane without sending', async () => {
+  const dir = new Directory('project', { 'config.js': 'const api_key = "sk-abcdefghijklmnopqrstuvwxyz123456";\n' });
+  const h = harness();
+  await h.link(dir);
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'sec1', requests: ['config.js'], files: [], replyText: 'READ_FILE: config.js', originalTask: 'Task', tokenUsage: { used: 10000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+    if (msg.type === 'fill') { fills.push(msg); return { ok: true, sent: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  await startAuto(h);
+  assert.equal(fills.length, 0);
+  assert.equal(h.get('auto-toggle').checked, false);
+  assert.equal(h.get('requests-pane').hidden, false);
+  assert.match(h.status(), /secret/i);
+});
+
+test('auto-serve pauses on non-empty draft (status flag and race-condition draftBlocked)', async () => {
+  const dir = new Directory('project', { 'a.js': 'const a = 1;\n' });
+  const h = harness();
+  await h.link(dir);
+  let draftNonEmpty = true, fillReply = { ok: false, draftBlocked: true };
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'd1', requests: ['a.js'], files: [], replyText: 'READ_FILE: a.js', originalTask: 'Task', tokenUsage: { used: 10000, limit: 1000000, source: 'page' }, draftNonEmpty };
+    if (msg.type === 'fill') { fills.push(msg); return fillReply; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  await startAuto(h);
+  assert.equal(fills.length, 0);
+  assert.equal(h.get('auto-toggle').checked, false);
+  assert.match(h.status(), /draft/i);
+
+  draftNonEmpty = false;
+  await startAuto(h);
+  assert.equal(fills.length, 1);
+  assert.equal(h.get('auto-toggle').checked, false);
+  assert.match(h.status(), /draft/i);
+});
+
+test('auto-serve stops on duplicate-request loop and prevents repeat fill', async () => {
+  const dir = new Directory('project', { 'a.js': 'const a = 1;\n' });
+  const h = harness();
+  await h.link(dir);
+  let round = 0;
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') {
+      round++;
+      return { generating: false, hasReply: true, replyId: round, replyFingerprint: 'dup' + round, requests: [round === 1 ? 'a.js' : 'A.JS'], files: [], replyText: 'READ_FILE: a.js', originalTask: 'Task', tokenUsage: { used: 10000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+    }
+    if (msg.type === 'fill') { fills.push(msg); return { ok: true, sent: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  await startAuto(h);
+  assert.equal(fills.length, 1);
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(fills.length, 1);
+  assert.equal(h.get('auto-toggle').checked, false);
+  assert.match(h.status(), /same|repeat|duplicate|loop/i);
+});
+
+test('auto-serve pins the starting tab and stops cleanly if it closes or navigates away', async () => {
+  const dir = new Directory('project', { 'a.js': 'const a = 1;\n' });
+  const h = harness();
+  await h.link(dir);
+  let activeTab = { id: 10, url: 'https://aistudio.google.com/prompts/1' };
+  let pinnedTabState = { id: 10, url: 'https://aistudio.google.com/prompts/1' };
+  const polledTabs = [];
+  h.context.chrome.tabs.query = async () => [activeTab];
+  h.context.chrome.tabs.get = async id => {
+    if (id !== 10 || !pinnedTabState) throw Error('No tab with id: ' + id);
+    return pinnedTabState;
+  };
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') {
+      polledTabs.push(tabId);
+      return { generating: true, hasReply: false, replyId: null, replyFingerprint: '', requests: [], files: [], replyText: '', originalTask: '', tokenUsage: { used: 5000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+    }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  await startAuto(h);
+  // Active tab changes in the browser, but auto-serve keeps polling pinned tab 10.
+  activeTab = { id: 99, url: 'https://chatgpt.com/' };
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.deepEqual(polledTabs, [10, 10]);
+
+  // Pinned tab navigates to an unsupported site -> stop cleanly.
+  pinnedTabState = { id: 10, url: 'https://example.com/' };
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, false);
+
+  // Restart on tab 10, then close tab 10 -> stop cleanly.
+  pinnedTabState = { id: 10, url: 'https://aistudio.google.com/prompts/1' };
+  activeTab = pinnedTabState;
+  await startAuto(h);
+  pinnedTabState = null;
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, false);
+});
+
+test('auto-stop works while busy and mid-await without letting an in-flight poll fill the chat', async () => {
+  const dir = new Directory('project', { 'a.js': 'const a = 1;\n' });
+  const h = harness();
+  await h.link(dir);
+  let resolveStatus = null, statusCalls = 0;
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') {
+      statusCalls++;
+      return new Promise(resolve => { resolveStatus = resolve; });
+    }
+    if (msg.type === 'fill') { fills.push(msg); return { ok: true, sent: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  // Start auto-serve: pollAutoStep suspends awaiting status.
+  const toggle = h.get('auto-toggle');
+  toggle.checked = true;
+  const startPromise = toggle.onchange?.({ target: toggle });
+  await tick(h);
+  assert.equal(statusCalls, 1);
+  assert.equal(h.get('auto-stop').hidden, false);
+
+  // Stop mid-await, then resolve the stale status response: fill must NOT run.
+  await h.click('auto-stop');
+  assert.equal(h.get('auto-toggle').checked, false);
+  assert.equal(h.get('auto-stop').hidden, true);
+  resolveStatus({ generating: false, hasReply: true, replyId: 1, replyFingerprint: 'stale1', requests: ['a.js'], files: [], replyText: 'READ_FILE: a.js', originalTask: 'Task', tokenUsage: { used: 10000, limit: 1000000, source: 'page' }, draftNonEmpty: false });
+  await startPromise;
+  await tick(h);
+  assert.equal(fills.length, 0);
+
+  // Also test clicking #auto-stop while busy === true (e.g. during an in-flight scan).
+  resolveStatus = null;
+  const origEntries = dir.entries.bind(dir);
+  let releaseScan;
+  let blockScan = false;
+  dir.entries = async function* () {
+    if (blockScan) await new Promise(r => { releaseScan = r; });
+    yield* origEntries();
+  };
+  toggle.checked = true;
+  toggle.onchange?.({ target: toggle });
+  await tick(h);
+  resolveStatus?.({ generating: true, hasReply: false, replyId: null, replyFingerprint: '', requests: [], files: [], replyText: '', originalTask: '', tokenUsage: { used: 1000, limit: 1000000, source: 'page' }, draftNonEmpty: false });
+  await tick(h);
+
+  blockScan = true;
+  const scanPromise = h.click('scan');
+  await tick(h);
+  assert.equal(h.get('auto-stop').disabled, false);
+  await h.click('auto-stop');
+  assert.equal(h.get('auto-toggle').checked, false);
+  assert.equal(h.get('auto-stop').hidden, true);
+  releaseScan();
+  await scanPromise;
+});
+
+test('manual Fresh-chat prompt button builds, copies, and dismisses the continuation prompt', async () => {
+  const dir = new Directory('project', { 'main.js': 'console.log(1);\n' });
+  const h = harness();
+  await h.link(dir);
+  h.get('files').querySelectorAll('input').find(b => b.attributes['aria-label'] === 'Share main.js').checked = true;
+  await h.click('copy');
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'h1', requests: ['other.js'], files: [], replyText: 'Notes\nHANDOFF_STATE:\nChecked main.js.', originalTask: 'Review security', tokenUsage: { used: 300000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  await h.click('build-handoff');
+  assert.equal(h.get('handoff-pane').hidden, false);
+  const prompt = h.get('handoff-prompt').value;
+  assert.match(prompt, /Review security/);
+  assert.match(prompt, /main\.js/);
+  assert.match(prompt, /Checked main\.js\./);
+  await h.click('copy-handoff');
+  assert.equal(h.clipboards.at(-1), prompt);
+  assert.match(h.status(), /Copied/i);
+  await h.click('close-handoff');
+  assert.equal(h.get('handoff-pane').hidden, true);
+});
+
+test('READ_FILE parser normalizes backslashes, leading slashes, and trailing annotations without breaking spaces', async () => {
+  const h = harness();
+  const got = h.context.promptFs.fileRequests([
+    'READ_FILE: src\\auth\\login.py',
+    'READ_FILE: /src/app.js (lines 1-80)',
+    'READ_FILE: ./docs/plan.md — check section 2',
+    'READ_FILE: my docs/final report.md'
+  ].join('\n'));
+  assert.deepEqual([...got], [
+    'src/auth/login.py',
+    'src/app.js',
+    'docs/plan.md',
+    'my docs/final report.md'
+  ]);
+});
+
+test('agent ignores READ_FILE inside Thought blocks and non-request code blocks, but keeps pure request blocks', async () => {
+  const a1 = agentHarness({
+    url: 'https://aistudio.google.com/prompts/test',
+    build(body, el) {
+      body.append(
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container user' }, 'MY TASK: Audit')),
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container model' },
+          el('ms-thought-chunk', {}, 'Maybe I should check\nREAD_FILE: from_thought.py'),
+          el('p', {}, 'Audit complete! Example syntax:'),
+          el('pre', {}, el('code', {}, '# example\nREAD_FILE: from_code_example.py')),
+          el('p', {}, 'READ_FILE: real_request.py')))
+      );
+    }
+  });
+  const s1 = await a1.send({ type: 'status', inventoryPaths: [] });
+  assert.deepEqual(s1.requests, ['real_request.py']);
+
+  // Pure request-only code block MUST still be parsed.
+  const a2 = agentHarness({
+    url: 'https://aistudio.google.com/prompts/test',
+    build(body, el) {
+      body.append(
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container user' }, 'MY TASK: Audit')),
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container model' },
+          el('pre', {}, el('code', {}, 'READ_FILE: inside_pure_block.py\nREAD_FILE: second.py'))))
+      );
+    }
+  });
+  const s2 = await a2.send({ type: 'status', inventoryPaths: [] });
+  assert.deepEqual(s2.requests, ['inside_pure_block.py', 'second.py']);
+});
+
+test('auto-serve pauses with a warning when AI Studio returns an error turn instead of claiming completion', async () => {
+  const a = agentHarness({
+    url: 'https://aistudio.google.com/prompts/test',
+    build(body, el) {
+      body.append(
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container user' }, 'MY TASK: Audit')),
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container model' }, 'Model · 12:30 AM\nAn internal error has occurred. Please try again.'))
+      );
+    }
+  });
+  const st = await a.send({ type: 'status', inventoryPaths: [] });
+  assert.match(st.replyError, /internal error/i);
+
+  const dir = new Directory('project', { 'a.js': 'export const a = 1;\n' });
+  const h = harness();
+  await h.link(dir);
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'err1', requests: [], files: [], replyText: 'An internal error has occurred.', replyError: 'An internal error has occurred.', originalTask: 'Audit', tokenUsage: { used: 50000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  await startAuto(h);
+  assert.equal(h.get('auto-toggle').checked, false);
+  assert.match(h.status(), /paused: chat returned an error/i);
+  assert.doesNotMatch(h.status(), /complete/i);
+});
+
+test('auto-serve supports line-range READ_FILE: path:start-end spot-checks', async () => {
+  const dir = new Directory('project', {
+    'engine.py': 'line1\nline2\nline3\nline4\nline5\n'
+  });
+  const h = harness();
+  await h.link(dir);
+  const fills = [];
+  let step = 0;
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') {
+      if (step === 0) return { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'lr1', requests: ['engine.py:2-4'], files: [], replyText: 'READ_FILE: engine.py:2-4', originalTask: 'Spot check', tokenUsage: { used: 10000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+      return { generating: false, hasReply: true, replyId: 2, replyFingerprint: 'lr2', requests: [], files: [], replyText: 'Verified lines 2-4.', originalTask: 'Spot check', tokenUsage: { used: 11000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+    }
+    if (msg.type === 'fill') { fills.push(msg); step++; return { ok: true, sent: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  await startAuto(h);
+  assert.equal(fills.length, 1);
+  assert.match(fills[0].prompt, /FILE: engine\.py:2-4/);
+  assert.match(fills[0].prompt, /2: line2\n3: line3\n4: line4/);
+  assert.doesNotMatch(fills[0].prompt, /1: line1/);
+  assert.doesNotMatch(fills[0].prompt, /5: line5/);
+});
+
+test('pxpipe toggle sends PNG pages via local bridge and shows friendly error when offline', async () => {
+  const dir = new Directory('project', { 'a.js': 'export const a = 1;\n', 'b.js': 'export const b = 2;\n' });
+  const h = harness();
+  await h.link(dir);
+  for (const box of h.get('files').querySelectorAll('input')) box.checked = true;
+  h.get('opt-pxpipe').checked = true;
+
+  // Offline bridge -> friendly actionable error
+  h.context.fetch = async () => { throw Error('ECONNREFUSED'); };
+  await h.click('fill');
+  assert.match(h.status(), /pxpipe bridge is not running/i);
+
+  // Online bridge -> attaches PNG pages + neutral hybrid prompt + savings report
+  const sent = [];
+  h.context.fetch = async (url, opts) => {
+    assert.match(url, /127\.0\.0\.1:47822\/export$/);
+    const body = JSON.parse(opts.body);
+    assert.equal(body.files.length, 2);
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ok: true,
+          pages: [{ name: 'page-001.png', mimeType: 'image/png', base64: 'iVBORw0KGgo=' }],
+          factsheet: '[Exact identifiers: a.js · b.js]',
+          stats: { fileCount: 2, pageCount: 1, textTokens: 4000, imageTokens: 1120, percentSaved: 72 }
+        };
+      }
+    };
+  };
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'fill') { sent.push(msg); return { ok: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  await h.click('fill');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].images.length, 1);
+  assert.equal(sent[0].images[0].name, 'page-001.png');
+  assert.match(sent[0].prompt, /VERBATIM IDENTIFIER INDEX/);
+  assert.match(sent[0].prompt, /DO NOT write or run Python, PIL, OpenCV, or OCR scripts/i);
+  assert.match(sent[0].prompt, /READ_FILE: path\/to\/file\.ext:start-end/);
+  assert.match(h.status(), /Attached 1 pxpipe PNG page.*72% saved/i);
 });
 
 (async () => {
