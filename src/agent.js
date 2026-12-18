@@ -5,7 +5,7 @@
 (() => {
   if (globalThis.promptFsAgent) return; // Already listening in this tab.
   globalThis.promptFsAgent = true;
-  const { LIMIT, bytes, headerPath, validateFiles, parse, deletePath, detectLatestReply, filesFromReply, fileRequests } = globalThis.promptFs;
+  const { LIMIT, bytes, headerPath, validateFiles, parse, deletePath, detectLatestReply, filesFromReply, fileRequests, dirRequests, extractRequestText } = globalThis.promptFs;
 
   // Main prompt editors on supported chat sites (ChatGPT, Claude, Gemini, DeepSeek, AI Studio and others).
   const PROMPT_BOXES = '#prompt-textarea, div.ProseMirror[contenteditable="true"], rich-textarea .ql-editor, textarea#chat-input, ms-prompt-input-wrapper textarea, ms-autosize-textarea textarea, textarea[aria-label*="prompt" i], textarea[placeholder*="Ask" i], textarea[placeholder*="Message" i]';
@@ -110,12 +110,14 @@
   function latestReply(inventoryPaths) {
     const scope = detectLatestReply(document);
     if (!replyIds.has(scope)) replyIds.set(scope, nextReplyId++);
-    // The AI may ask to see files (READ_FILE: path) as well as, or instead of, changing some.
-    const requests = fileRequests(scope.innerText || scope.textContent || '');
+    // The AI may ask to see files (READ_FILE: path) or folders (LIST_DIR: path) as well as, or instead of, changing some.
+    const reqText = extractRequestText(scope);
+    const requests = fileRequests(reqText);
+    const dirs = dirRequests ? dirRequests(reqText) : [];
     let files = [];
     try { files = filesFromReply(scope, { parse, headerPath, validateFiles, inventoryPaths }); }
-    catch (error) { if (!requests.length) throw error; }
-    return { files, requests, replyId: replyIds.get(scope) };
+    catch (error) { if (!requests.length && !dirs.length) throw error; }
+    return { files, requests, dirRequests: dirs, replyId: replyIds.get(scope) };
   }
 
   // Complete code blocks inside the current page selection, or the selected text.

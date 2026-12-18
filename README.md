@@ -109,13 +109,15 @@ DELETE: src/old.js
 
 Deletions appear in the review list in red and can be undone like any other change.
 
-**Ask to see a file** (when the AI needs a file you didn't share):
+**Ask to see a file or folder** (when the AI needs files or directories you didn't share):
 
 ```text
 READ_FILE: src/utils/date.js
+READ_FILE: src/utils/date.js:10-40
+LIST_DIR: src/components
 ```
 
-One line per file, up to 20 per reply. You decide whether to send them; see step 3.
+One line per request, up to 20 files and 20 folders per reply. Line ranges (`:start-end`, `:start`, `#Lstart-Lend`) send numbered slices while still checking the full file for secrets and keeping it as the conflict baseline. `LIST_DIR:` lists up to 200 non-ignored, non-sensitive entries (use `.` for the project root). Requests inside AI Studio Thought blocks and non-request code blocks are ignored, and Windows backslashes, leading slashes and trailing notes are normalized. You decide whether to send them; see step 3.
 
 `FILE:` headers can also be written as comments, such as `// FILE: src/main.js`, `# FILE: script.py` or `<!-- FILE: index.html -->`, and paths may contain spaces and hyphens. A JSON manifest is also accepted:
 

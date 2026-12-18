@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Improved `READ_FILE:` handling and added `LIST_DIR:`: requests can now ask for line ranges (`READ_FILE: path:start-end` or `#Lstart-Lend`) and directory listings (`LIST_DIR: path` or `.`, filtered by `.gitignore` and safety rules). Windows backslashes, leading slashes and trailing annotations are normalized, and AI Studio Thought blocks and non-request code blocks are ignored when scanning for requests. Possible secrets are still checked against the full file, and the full file is kept as the baseline for conflict checks.
 - Shortened the extension description to fit Chrome's 132-character limit and added a regression check.
 - Added `npm run package` to build a ZIP from the latest commit. CI checks the extracted extension with the same tests as the source.
 - Fixed: **Apply latest reply** couldn't find the AI reply on ChatGPT's late-2026 page, which no longer marks messages with `data-message-author-role`. It now also recognises the newer message markers, keeps the older ones, and reads code boxes that store each line separately with their line breaks intact.

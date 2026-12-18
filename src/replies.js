@@ -7,8 +7,13 @@
    * .model-prompt-container, and ms-code-block ... pre > code.
    * Other sites are matched by their assistant message markers below. Those
    * markers come from each site's public page structure and can change. */
+  const EXCLUDED_UI = '#prompt-fs, [hidden], [aria-hidden="true"]';
+  const THOUGHT_SELECTOR = 'ms-thought-chunk, .thought-container, .thinking-container, [data-testid="thought-chunk"]';
+  const BLOCK_TAGS = new Set(['DIV', 'P', 'LI', 'BR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE', 'TR']);
+  const excludedNode = node => !!node?.closest?.(EXCLUDED_UI);
+
   function detectLatestReply(doc = document) {
-    const excluded = node => !!node.closest('#prompt-fs, [hidden], [aria-hidden="true"]');
+    const excluded = excludedNode;
     const studioTurns = [...doc.querySelectorAll('ms-chat-turn')].filter(node => !excluded(node));
     if (studioTurns.length) {
       const modelTurns = studioTurns.filter(turn =>
@@ -196,5 +201,41 @@
     if (/^\s*(?:<!doctype\s+html|<html(?:\s|>))/i.test(content)) return 'html';
     return '';
   }
-  Object.assign(promptFs, { detectLatestReply, assertReplyFinished, filesFromReply });
+  // Read reply text for READ_FILE / LIST_DIR parsing while skipping AI Studio
+  // Thought blocks and code blocks that don't consist solely of request lines.
+  function extractRequestText(scope) {
+    if (!scope) return '';
+    if (!scope.querySelector?.(`${THOUGHT_SELECTOR}, pre, ms-code-block`)) {
+      return String(scope.innerText || scope.textContent || '').trim();
+    }
+    const onlyReqs = promptFs.onlyRequests || (() => false);
+    const parts = [];
+    const walk = node => {
+      if (!node) return;
+      if (typeof node === 'string') { parts.push(node); return; }
+      if (node.nodeType === 3) { parts.push(node.nodeValue ?? node.textContent ?? ''); return; }
+      if (node.nodeType !== 1) return;
+      if (excludedNode(node) || node.matches?.(THOUGHT_SELECTOR)) return;
+      if (node.matches?.('pre, ms-code-block')) {
+        const cmLines = node.querySelectorAll?.('.cm-line');
+        const blockText = (cmLines?.length ? [...cmLines].map(line => line.textContent).join('\n') : (node.innerText || node.textContent || '')).trim();
+        if (blockText && onlyReqs(blockText)) parts.push('\n', blockText, '\n');
+        return;
+      }
+      const tag = node.tagName || '';
+      if (tag === 'BR') { parts.push('\n'); return; }
+      const isBlock = BLOCK_TAGS.has(tag);
+      if (isBlock) parts.push('\n');
+      const kids = node.childNodes?.length ? node.childNodes : node.children;
+      if (kids?.length) {
+        for (const child of kids) walk(child);
+      } else if (node.textContent) {
+        parts.push(node.textContent);
+      }
+      if (isBlock) parts.push('\n');
+    };
+    walk(scope);
+    return parts.join('').replace(/\n{3,}/g, '\n\n').trim();
+  }
+  Object.assign(promptFs, { detectLatestReply, assertReplyFinished, filesFromReply, extractRequestText });
 })();

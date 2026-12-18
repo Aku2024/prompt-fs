@@ -78,11 +78,62 @@
     const paths = [];
     for (const line of String(text).replace(/\r\n/g, '\n').split('\n')) {
       const match = line.match(REQUEST);
-      const path = match?.[1].replace(/^(?:\.\/)+/, '');
+      let path = match?.[1]?.trim();
+      if (!path) continue;
+      // Strip trailing annotations after a file path or line range (e.g. "src/app.py:10-40 (auth)" or "src/app.py — auth").
+      const annotated = path.match(/^(.+?(?:\.[a-z0-9]{1,8})?(?:[:#]L?\d+(?:-L?\d+)?)?)\s+(?:\([^)]*\)|[—–].*|#.*)$/i);
+      if (annotated && annotated[1].trim()) path = annotated[1].trim();
+      // Normalize Windows backslashes and strip leading "./" or "/" and stray quotes/backticks.
+      path = path.replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '').replace(/^[`"']|[`"']$/g, '').trim();
       if (path && !paths.includes(path) && paths.length < max) paths.push(path);
     }
     return paths;
   }
-  const onlyRequests = text => { const lines = String(text).split('\n').filter(l => l.trim()); return lines.length > 0 && lines.every(l => REQUEST.test(l)); };
-  Object.assign(promptFs, { fileRequests, onlyRequests, LIMIT, FILE_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, headerPath, validateFiles, parse });
+  function parseRequestSpec(spec) {
+    const raw = String(spec || '').trim();
+    const match = raw.match(/^(.+?)[:#]L?(\d+)(?:-L?(\d+))?$/i);
+    if (match) {
+      const startLine = Number(match[2]);
+      const endLine = match[3] ? Number(match[3]) : startLine;
+      if (Number.isInteger(startLine) && Number.isInteger(endLine) && startLine >= 1 && endLine >= startLine) {
+        return { spec: raw, path: match[1].trim(), startLine, endLine };
+      }
+    }
+    return { spec: raw, path: raw, startLine: null, endLine: null };
+  }
+  function sliceLines(content, startLine, endLine) {
+    const lines = String(content).replace(/\r\n/g, '\n').split('\n');
+    const total = lines.length;
+    const start = Math.max(1, Math.min(startLine, Math.max(1, total)));
+    const end = Math.max(start, Math.min(endLine, total));
+    const out = [];
+    for (let i = start; i <= end; i++) out.push(`${i}: ${lines[i - 1] ?? ''}`);
+    if (startLine > total || endLine > total) {
+      out.push(`(note: file has ${total} lines; requested ${startLine}-${endLine})`);
+    }
+    return { text: out.join('\n'), start, end, total };
+  }
+  function dirPathCheck(path) {
+    if (path === '.') return '.';
+    return pathCheck(path);
+  }
+  // "LIST_DIR: path" lines are the AI asking to browse a directory.
+  const DIR_REQUEST = /^\s*(?:[-*•]\s*)?[`"']?LIST_DIR:\s*[`"']?(.+?)[`"']?\s*$/i;
+  function dirRequests(text, max = 20) {
+    const dirs = [];
+    for (const line of String(text).replace(/\r\n/g, '\n').split('\n')) {
+      const match = line.match(DIR_REQUEST);
+      let p = match?.[1]?.trim();
+      if (!p) continue;
+      const annotated = p.match(/^(.+?)\s+(?:\([^)]*\)|[—–].*|#.*)$/i);
+      if (annotated && annotated[1].trim()) p = annotated[1].trim();
+      p = p.replace(/\\/g, '/').replace(/^[`"']|[`"']$/g, '').trim();
+      if (/^(?:\.\/?|\.?\/+|\/+)$/.test(p)) p = '.';
+      else p = p.replace(/^(?:\.\/|\/)+/, '').replace(/\/+$/, '').trim();
+      if (p && !dirs.includes(p) && dirs.length < max) dirs.push(p);
+    }
+    return dirs;
+  }
+  const onlyRequests = text => { const lines = String(text).split('\n').filter(l => l.trim()); return lines.length > 0 && lines.every(l => REQUEST.test(l) || DIR_REQUEST.test(l)); };
+  Object.assign(promptFs, { fileRequests, dirRequests, dirPathCheck, parseRequestSpec, sliceLines, onlyRequests, LIMIT, FILE_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, headerPath, validateFiles, parse });
 })();

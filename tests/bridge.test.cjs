@@ -48,6 +48,7 @@ class Element {
   walk() { return this.children.flatMap(c => [c, ...c.walk()]); }
   matches(selector) {
     selector = selector.trim();
+    if (selector.includes(',')) return selector.split(',').some(s => this.matches(s));
     if (selector === 'pre code') return this.tagName === 'CODE' && this.parentNode?.tagName === 'PRE';
     if (selector.startsWith('#')) return this.id === selector.slice(1);
     // Simple selectors: tag, .class and [attr], [attr=v], [attr^=v], [attr$=v], combined.
@@ -428,8 +429,121 @@ test('READ_FILE lines are collected, deduplicated and recognised as request-only
   const text = 'I need more context.\nREAD_FILE: src/util.js\n- `READ_FILE: ./lib/a.ts`\nread_file: src/util.js\nFILE: other.js';
   assert.equal(JSON.stringify(promptFs.fileRequests(text)), '["src/util.js","lib/a.ts"]');
   assert.equal(promptFs.onlyRequests('READ_FILE: a.js\n\nREAD_FILE: b.js\n'), true);
+  assert.equal(promptFs.onlyRequests('READ_FILE: a.js\nLIST_DIR: src\n'), true);
   assert.equal(promptFs.onlyRequests('READ_FILE: a.js\nconsole.log(1)'), false);
   assert.equal(promptFs.fileRequests(Array.from({ length: 30 }, (_, i) => 'READ_FILE: f' + i + '.js').join('\n')).length, 20);
+});
+
+test('READ_FILE and LIST_DIR normalize paths, strip annotations and parse line ranges', () => {
+  const { promptFs } = harness().context;
+  const reqText = [
+    'READ_FILE: src\\app.js (entry point)',
+    'READ_FILE: /lib/auth.ts:10-40 — login flow',
+    'READ_FILE: "docs/my page.md" # notes',
+    'READ_FILE: src/view.js#L5-L12',
+    'READ_FILE: README.md:7',
+    'READ_FILE: src/bad.js:20-5'
+  ].join('\n');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(promptFs.fileRequests(reqText))),
+    ['src/app.js', 'lib/auth.ts:10-40', 'docs/my page.md', 'src/view.js#L5-L12', 'README.md:7', 'src/bad.js:20-5']
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(promptFs.parseRequestSpec('lib/auth.ts:10-40'))), { spec: 'lib/auth.ts:10-40', path: 'lib/auth.ts', startLine: 10, endLine: 40 });
+  assert.deepEqual(JSON.parse(JSON.stringify(promptFs.parseRequestSpec('src/view.js#L5-L12'))), { spec: 'src/view.js#L5-L12', path: 'src/view.js', startLine: 5, endLine: 12 });
+  assert.deepEqual(JSON.parse(JSON.stringify(promptFs.parseRequestSpec('README.md:7'))), { spec: 'README.md:7', path: 'README.md', startLine: 7, endLine: 7 });
+  assert.equal(promptFs.parseRequestSpec('src/bad.js:20-5').startLine, null);
+  const sliced = promptFs.sliceLines('a\nb\nc\nd', 2, 10);
+  assert.equal(sliced.start, 2); assert.equal(sliced.end, 4);
+  assert.equal(sliced.text, '2: b\n3: c\n4: d\n(note: file has 4 lines; requested 2-10)');
+  const dirs = promptFs.dirRequests('LIST_DIR: ./\nLIST_DIR: /\nLIST_DIR: src\\sub\\ (modules)\n- `LIST_DIR: ../outside`');
+  assert.deepEqual(JSON.parse(JSON.stringify(dirs)), ['.', 'src/sub', '../outside']);
+  assert.equal(promptFs.dirPathCheck('.'), '.');
+  assert.throws(() => promptFs.dirPathCheck('../outside'));
+});
+
+test('extractRequestText ignores Thought blocks and non-request code blocks', () => {
+  const page = chatPage((body, el) => body.append(
+    el('ms-chat-turn', {},
+      el('div', { class: 'chat-turn-container model' },
+        el('ms-thought-chunk', {}, 'I should check:\nREAD_FILE: secret.js'),
+        el('pre', {}, el('code', {}, 'const example = 1;\nREAD_FILE: fake.js')),
+        el('ms-code-block', {}, el('div', { class: 'cm-editor' },
+          el('div', { class: 'cm-line' }, 'READ_FILE: from-block.js:1-10'),
+          el('div', { class: 'cm-line' }, 'LIST_DIR: src'))),
+        el('p', {}, 'READ_FILE: real.js'),
+        el('div', { hidden: '' }, 'READ_FILE: hidden.js')))));
+  const context = { document: page.doc, console, TextEncoder, TextDecoder, Map, Set, JSON };
+  vm.createContext(context);
+  vm.runInContext(['src/shared.js', 'src/edits.js', 'src/replies.js'].map(f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8')).join('\n'), context);
+  const text = context.promptFs.extractRequestText(page.latest());
+  assert.deepEqual(JSON.parse(JSON.stringify(context.promptFs.fileRequests(text))), ['from-block.js:1-10', 'real.js']);
+  assert.deepEqual(JSON.parse(JSON.stringify(context.promptFs.dirRequests(text))), ['src']);
+});
+
+test('READ_FILE slices and LIST_DIR respect safety rules and keep full-file baseline', async () => {
+  const dir = new Directory('project', {
+    '.gitignore': 'ignored-dir/\n*.log\n',
+    'src/app.js': 'line1\nline2\nline3\nline4\n',
+    'src/big.txt': 'x'.repeat(205_000),
+    'src/sub/helper.js': 'export const h = 1;\n',
+    'ignored-dir/secret.js': 'ignored\n',
+    '.git/config': 'hidden\n',
+    '.env': 'SECRET=1\n',
+    'app.log': 'noise\n',
+    'secret-file.js': 'const a = 1;\nconst api_key = "sk-abcdefghijklmnopqrstuvwxyz123456";\n'
+  });
+  const h = harness(); await h.link(dir);
+  const fills = [], send = h.context.chrome.tabs.sendMessage;
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'latest') {
+      return {
+        files: [],
+        requests: ['src/app.js:2-3', 'secret-file.js:1-1'],
+        dirRequests: ['src', 'ignored-dir', '../escape', 'missing-dir'],
+        replyId: 3
+      };
+    }
+    if (msg.type === 'fill') { fills.push(msg.prompt); return { ok: true }; }
+    return send(tabId, msg);
+  };
+  await h.click('latest');
+  assert.equal(h.get('requests-pane').hidden, false);
+  const text = h.get('requests').textContent;
+  assert.match(text, /LIST_DIR: src/);
+  assert.match(text, /in \.gitignore/);
+  assert.match(text, /unsafe path/);
+  assert.match(text, /not in folder/);
+  assert.match(text, /L2-3/);
+  assert.match(text, /possible secret/, 'Secret check runs on the full file even when sliced');
+  const boxes = h.get('requests').querySelectorAll('input');
+  assert.deepEqual(boxes.map(b => [b.checked, b.disabled]), [
+    [true, false], [false, true], [false, true], [false, true],
+    [true, false], [false, false]
+  ]);
+  assert.equal(h.get('send-requests').textContent, 'Send 2 requested items');
+  await h.click('send-requests');
+  assert.equal(fills.length, 1);
+  assert.match(fills[0], /DIRECTORY LISTINGS:\n\nDIR: src \(3 entries\)\n  sub\/\n  app\.js \(~6 tok\)\n  big\.txt \(>200 KB\)/);
+  assert.match(fills[0], /omit "N: " line-number prefixes from :start-end slices/);
+  assert.match(fills[0], /FILE: src\/app\.js:2-3\n2: line2\n3: line3/);
+  assert.doesNotMatch(fills[0], /sk-abcdef|ignored-dir|app\.log|\.env/);
+  // Baseline stores the full file, so an unmodified file is not flagged as a conflict.
+  await h.preview([{ path: 'src/app.js', content: 'line1\nLINE2\nline3\nline4\n' }]);
+  assert.doesNotMatch(h.get('changes').textContent, /edited since sharing/);
+  dir.shared.files.set('src/app.js', 'external edit\n');
+  await h.preview([{ path: 'src/app.js', content: 'from ai\n' }]);
+  assert.match(h.get('changes').textContent, /edited since sharing/);
+});
+
+test('LIST_DIR-only follow-up omits empty PROJECT FILES header', () => {
+  const { promptFs } = harness().context;
+  const prompt = promptFs.buildContext({
+    folder: 'project',
+    dirs: [{ path: '.', total: 1, truncated: false, entries: [{ name: 'src', kind: 'directory' }] }],
+    followUp: true
+  });
+  assert.match(prompt, /DIRECTORY LISTINGS:/);
+  assert.doesNotMatch(prompt, /PROJECT FILES:/);
 });
 
 test('requested files are checked, safe ones sent to the chat, and remembered as shared', async () => {

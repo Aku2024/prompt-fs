@@ -5,8 +5,8 @@
 (() => {
   'use strict';
   const promptFs = globalThis.promptFs, sites = globalThis.promptFsSites;
-  const { LIMIT, FILE_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, parse } = promptFs;
-  const BACKUP_LIMIT = 20_000_000;
+  const { LIMIT, FILE_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, dirPathCheck, parse, parseRequestSpec, sliceLines } = promptFs;
+  const BACKUP_LIMIT = 20_000_000, DIR_LIST_LIMIT = 200;
   let dir = null, busy = false, review = [], inventory = [], baseline = new Map(), history = [];
   let stagedReply = null, needsReconnect = false, requests = [];
   const h = (tag, attrs = {}, ...kids) => {
@@ -384,7 +384,7 @@
 
   action('latest', async () => {
     await permission(); clearReview();
-    const { files, replyId, requests: asked = [] } = await agent('latest', { inventoryPaths: inventory.map(f => f.path) });
+    const { files, replyId, requests: asked = [], dirRequests: askedDirs = [] } = await agent('latest', { inventoryPaths: inventory.map(f => f.path) });
     if (files.length) {
       $('source').value = JSON.stringify({ version: 1, files });
       await runPreview();
@@ -392,69 +392,162 @@
       for (const f of review) f.check.checked = !f.check.disabled;
       updateSaveLabel();
     }
-    if (asked.length) await showRequests(asked);
+    const totalAsked = asked.length + askedDirs.length;
+    if (totalAsked) await showRequests(asked, askedDirs);
     const count = review.filter(f => f.check.checked).length, conflicts = review.filter(f => f.conflict).length, failed = review.filter(f => f.error).length;
-    const askedNote = asked.length ? ` The AI also asked to see ${asked.length} file${asked.length === 1 ? '' : 's'}; send them below.` : '';
+    const askedLabel = askedDirs.length
+      ? `${totalAsked} item${totalAsked === 1 ? '' : 's'}`
+      : `${asked.length} file${asked.length === 1 ? '' : 's'}`;
+    const askedNote = totalAsked ? ` The AI also asked to see ${askedLabel}; send them below.` : '';
     if (failed) say(`${failed} edit${failed === 1 ? '' : 's'} couldn't be matched to the current file${count ? `; ${count} other change${count === 1 ? ' is' : 's are'} ready to save` : ''}. Open the file marked "edit failed" for details.` + askedNote, 'warn');
     else if (conflicts) say(`${conflicts} file(s) changed since you shared context. Those files are blocked; send fresh context for them.` + askedNote);
     else if (count) say(`Found ${count} changed file${count === 1 ? '' : 's'} in the latest reply. Check them below, then save.` + askedNote, 'ok');
-    else if (asked.length) say(`The AI asked to see ${asked.length} file${asked.length === 1 ? '' : 's'}. Check the list below, then press Send requested files.`, 'ok');
+    else if (totalAsked) say(`The AI asked to see ${askedLabel}. Check the list below, then press Send requested ${askedDirs.length ? 'items' : 'files'}.`, 'ok');
     else say('The latest AI files already match your folder. Nothing to save.');
   });
 
-  // ---- READ_FILE requests -----------------------------------------------------
+  // ---- READ_FILE & LIST_DIR requests -----------------------------------------
   // Each requested path is checked against the same safety rules as saving:
   // sensitive files (keys, .env and so on) are never offered, and possible
   // secrets start unticked. Nothing is sent until you press the button.
-  async function showRequests(asked) {
-    clearRequests();
-    for (const path of asked) {
-      const row = { path, content: null, state: 'found', note: '' };
+  async function listDirectory(relPath, { maxEntries = DIR_LIST_LIMIT, maxScan = 10000 } = {}) {
+    const useGitignore = $('opt-gitignore').checked;
+    let rules = [];
+    const readIgnore = async (handle, prefix) => {
+      if (!useGitignore) return;
       try {
-        pathCheck(path);
-        row.content = await read(path);
-        if (row.content === null) { row.state = 'missing'; row.note = 'not in folder'; }
-        else if (secret.test(row.content)) { row.state = 'secret'; row.note = 'possible secret'; }
+        const fh = await handle.getFileHandle('.gitignore');
+        rules = [...rules, compileIgnore(await (await fh.getFile()).text(), prefix)];
+      } catch {}
+    };
+    let current = dir;
+    await readIgnore(current, '');
+    if (relPath !== '.') {
+      let prefix = '';
+      for (const part of relPath.split('/')) {
+        const nextPath = prefix + part;
+        if (excluded.test(part) || sensitive.test(nextPath)) throw Error('Blocked directory: ' + relPath);
+        if (rules.length && isIgnored(nextPath, true, rules)) throw Error('Ignored by .gitignore: ' + relPath);
+        current = await current.getDirectoryHandle(part);
+        prefix = nextPath + '/';
+        await readIgnore(current, prefix);
+      }
+    }
+    const basePrefix = relPath === '.' ? '' : relPath + '/';
+    const dirs = [], files = [];
+    let scanned = 0, total = 0;
+    for await (const [name, entry] of current.entries()) {
+      if (++scanned > maxScan) break;
+      const entryPath = basePrefix + name;
+      if (excluded.test(name) || sensitive.test(entryPath)) continue;
+      if (rules.length && isIgnored(entryPath, entry.kind === 'directory', rules)) continue;
+      total++;
+      if (entry.kind === 'directory') dirs.push({ name, kind: 'directory' });
+      else files.push({ name, kind: 'file', entry });
+    }
+    dirs.sort((a, b) => a.name.localeCompare(b.name));
+    files.sort((a, b) => a.name.localeCompare(b.name));
+    const combined = [...dirs, ...files].slice(0, maxEntries);
+    const entries = [];
+    for (const item of combined) {
+      if (item.kind === 'directory') { entries.push({ name: item.name, kind: 'directory' }); continue; }
+      let size = null;
+      try { size = (await item.entry.getFile()).size; } catch {}
+      entries.push({ name: item.name, kind: 'file', size });
+    }
+    return { path: relPath, entries, total, truncated: total > entries.length || scanned > maxScan };
+  }
+  async function showRequests(asked, askedDirs = []) {
+    clearRequests();
+    for (const rawDir of askedDirs) {
+      const row = { kind: 'dir', path: rawDir, state: 'found', note: '' };
+      try {
+        const norm = dirPathCheck(rawDir);
+        row.path = norm;
+        const listing = await listDirectory(norm);
+        row.note = `${listing.total} entr${listing.total === 1 ? 'y' : 'ies'}`;
+      } catch (e) {
+        if (e.name === 'NotFoundError') { row.state = 'missing'; row.note = 'not in folder'; }
+        else if (e.name === 'TypeMismatchError') { row.state = 'missing'; row.note = 'not a directory'; }
+        else if (/Ignored by \.gitignore/.test(e.message)) { row.state = 'blocked'; row.note = 'in .gitignore'; }
+        else { row.state = 'blocked'; row.note = /Sensitive/.test(e.message) ? 'sensitive, not sent' : 'unsafe path'; }
+      }
+      const labelText = `LIST_DIR: ${row.path}`;
+      row.check = h('input', { type: 'checkbox', 'aria-label': 'Send ' + labelText });
+      row.check.checked = row.state === 'found'; row.check.disabled = row.state === 'missing' || row.state === 'blocked';
+      row.check.onchange = updateRequestLabel;
+      $('requests').append(h('div', { className: 'row' }, h('label', { className: 'request' }, row.check, h('span', { className: 'path', text: labelText }),
+        row.note ? h('span', { className: 'chip ' + (row.state === 'missing' || row.state === 'found' ? 'unchanged' : 'secret'), text: row.note }) : null)));
+      requests.push(row);
+    }
+    for (const rawSpec of asked) {
+      const parsed = parseRequestSpec(rawSpec);
+      const row = { kind: 'file', path: parsed.path, startLine: parsed.startLine, endLine: parsed.endLine, content: null, state: 'found', note: '' };
+      try {
+        pathCheck(parsed.path);
+        const full = await read(parsed.path);
+        if (full === null) { row.state = 'missing'; row.note = 'not in folder'; }
+        else {
+          const sliced = parsed.startLine ? sliceLines(full, parsed.startLine, parsed.endLine) : null;
+          row.content = sliced ? sliced.text : full;
+          if (sliced) row.note = `L${sliced.start}-${sliced.end}`;
+          if (secret.test(full)) { row.state = 'secret'; row.note = 'possible secret'; }
+        }
       } catch (e) {
         row.state = 'blocked'; row.note = /Sensitive/.test(e.message) ? 'sensitive, not sent' : /exceeds|UTF-8|Binary/.test(e.message) ? 'not a small text file' : 'unsafe path';
       }
-      row.check = h('input', { type: 'checkbox', 'aria-label': 'Send ' + path });
+      const labelText = row.startLine ? `${row.path}:${row.startLine}-${row.endLine}` : row.path;
+      row.check = h('input', { type: 'checkbox', 'aria-label': 'Send ' + labelText });
       row.check.checked = row.state === 'found'; row.check.disabled = row.state === 'missing' || row.state === 'blocked';
       row.check.onchange = updateRequestLabel;
       const tokens = row.content ? estimateTokens(row.content) : 0;
-      $('requests').append(h('div', { className: 'row' }, h('label', { className: 'request' }, row.check, h('span', { className: 'path', text: path }),
-        row.note ? h('span', { className: 'chip ' + (row.state === 'missing' ? 'unchanged' : 'secret'), text: row.note }) : null,
+      $('requests').append(h('div', { className: 'row' }, h('label', { className: 'request' }, row.check, h('span', { className: 'path', text: labelText }),
+        row.note ? h('span', { className: 'chip ' + (row.state === 'missing' || row.state === 'found' ? 'unchanged' : 'secret'), text: row.note }) : null,
         tokens ? h('span', { className: 'stat', text: formatTokens(tokens), title: 'Estimated tokens' }) : null)));
       requests.push(row);
     }
     $('requests-pane').hidden = false; updateRequestLabel(); refreshSteps();
   }
   function updateRequestLabel() {
-    const n = requests.filter(r => r.check.checked && !r.check.disabled).length;
-    $('send-requests').textContent = n ? `Send ${n} requested file${n === 1 ? '' : 's'}` : 'Nothing to send';
+    const checked = requests.filter(r => r.check.checked && !r.check.disabled);
+    const hasDir = checked.some(r => r.kind === 'dir');
+    const noun = hasDir ? 'item' : 'file';
+    $('send-requests').textContent = checked.length ? `Send ${checked.length} requested ${noun}${checked.length === 1 ? '' : 's'}` : 'Nothing to send';
   }
   $('skip-requests').onclick = () => { clearRequests(); refreshSteps(); say('Requested files skipped.', 'info'); };
   action('send-requests', async () => {
     await permission();
-    const chosen = [];
+    const chosenFiles = [], chosenDirs = [];
     for (const r of requests) {
       if (!r.check.checked || r.check.disabled) continue;
-      const content = await read(r.path); // Fresh copy, in case the file changed since the list was shown.
-      if (content === null) throw Error(r.path + ' no longer exists. Click Apply latest reply again.');
-      chosen.push({ path: r.path, content });
+      if (r.kind === 'dir') {
+        chosenDirs.push(await listDirectory(r.path));
+        continue;
+      }
+      const full = await read(r.path); // Fresh copy, in case the file changed since the list was shown.
+      if (full === null) throw Error(r.path + ' no longer exists. Click Apply latest reply again.');
+      const sliced = r.startLine ? sliceLines(full, r.startLine, r.endLine) : null;
+      chosenFiles.push({
+        path: sliced ? `${r.path}:${sliced.start}-${sliced.end}` : r.path,
+        filePath: r.path,
+        fullContent: full,
+        content: sliced ? sliced.text : full
+      });
     }
-    if (!chosen.length) throw Error('Tick at least one requested file, or press Skip.');
-    const prompt = buildContext({ folder: dir.name, files: chosen, followUp: true });
-    if (bytes(prompt) > LIMIT) throw Error('The requested files exceed 2 MB. Untick some of them.');
+    const totalCount = chosenFiles.length + chosenDirs.length;
+    if (!totalCount) throw Error('Tick at least one requested item, or press Skip.');
+    const prompt = buildContext({ folder: dir.name, files: chosenFiles, dirs: chosenDirs, followUp: true });
+    if (bytes(prompt) > LIMIT) throw Error('The requested items exceed 2 MB. Untick some of them.');
     const result = await agent('fill', { prompt });
-    if (result.already) { say('These files are already in the chat draft. Nothing added.', 'info'); return; }
-    // Remember them as shared (for conflict checks and Changed) and tick them for next time.
-    for (const f of chosen) {
-      baseline.set(pathKey(f.path), f.content);
-      const listed = inventory.find(item => pathKey(item.path) === pathKey(f.path)); if (listed?.check) listed.check.checked = true;
+    if (result.already) { say('These items are already in the chat draft. Nothing added.', 'info'); return; }
+    // Remember them as shared (for conflict checks and Changed) using the full file contents.
+    for (const f of chosenFiles) {
+      baseline.set(pathKey(f.filePath), f.fullContent);
+      const listed = inventory.find(item => pathKey(item.path) === pathKey(f.filePath)); if (listed?.check) listed.check.checked = true;
     }
     clearRequests(); updateContextLabel(); await saveSession();
-    say(`Added ${chosen.length} requested file${chosen.length === 1 ? '' : 's'} to your chat draft. Send the message, then use Apply latest reply again.`, 'ok');
+    const noun = chosenDirs.length ? 'item' : 'file';
+    say(`Added ${totalCount} requested ${noun}${totalCount === 1 ? '' : 's'} to your chat draft. Send the message, then use Apply latest reply again.`, 'ok');
   });
   action('grab', async () => {
     clearReview(); const { files } = await agent('selectedFiles');
