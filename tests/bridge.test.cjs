@@ -985,6 +985,25 @@ test('agent sub-harness: status handles prose-only replies, newest user turns, a
   a4.doc.body.children[3].children[0].textContent = 'Model · 12:24 AM\nThought';
   const s4ThoughtOnly = await a4.send({ type: 'status', inventoryPaths: [] });
   assert.equal(s4ThoughtOnly.generating, true);
+
+  // Background task button outside ms-run-button (e.g. AI Studio sidebar "3 of 4 done" with progress_activity/spinner) MUST NOT trigger generating.
+  a4.doc.body.children[3].children[0].textContent = 'READ_FILE: src/app.js';
+  const bgBtn = a4.doc.createElement('button');
+  const bgIcon = a4.doc.createElement('span');
+  bgIcon.textContent = 'progress_activity';
+  bgBtn.append(bgIcon, '3 of 4 done', a4.doc.createElement('mat-progress-spinner'));
+  a4.doc.body.append(bgBtn);
+  const s4BgTask = await a4.send({ type: 'status', inventoryPaths: [] });
+  assert.equal(s4BgTask.generating, false);
+
+  // Unrelated button whose aria-label sentence contains the word "stop" (e.g. a chat history title) MUST NOT trigger generating.
+  a4.doc.body.children.pop();
+  const titleBtn = a4.doc.createElement('button');
+  titleBtn.setAttribute('aria-label', 'you youb is to now stop and ma');
+  titleBtn.textContent = 'History item';
+  a4.doc.body.append(titleBtn);
+  const s4TitleStop = await a4.send({ type: 'status', inventoryPaths: [] });
+  assert.equal(s4TitleStop.generating, false);
 });
 
 const tick = async h => { for (let i = 0; i < 6; i++) await h.settle(); };
@@ -1512,6 +1531,166 @@ test('pxpipe toggle sends PNG pages via local bridge and shows friendly error wh
   assert.match(sent[0].prompt, /DO NOT write or run Python, PIL, OpenCV, or OCR scripts/i);
   assert.match(sent[0].prompt, /READ_FILE: path\/to\/file\.ext:start-end/);
   assert.match(h.status(), /Attached 1 pxpipe PNG page.*72% saved/i);
+});
+
+test('QoL: auto-serve pre-send grace, fill-handoff, pxpipe health badge, and excluded dirs', async () => {
+  const dir = new Directory('project', {
+    'app.py': 'print(1)\n',
+    '.venv': { 'lib.py': 'ignored\n' },
+    '__pycache__': { 'app.py': 'ignored\n' }
+  });
+  const h = harness();
+  await h.link(dir);
+  // .venv and __pycache__ must be excluded
+  const listedPaths = [...h.get('files').querySelectorAll('span.path')].map(s => s.textContent);
+  assert.deepEqual(listedPaths, ['app.py']);
+
+  // pxpipe health check updates badge when toggled on
+  h.context.fetch = async url => {
+    assert.match(url, /\/health$/);
+    return { ok: true, async json() { return { ok: true, model: 'gemini-4-neon', version: '0.18.4' }; } };
+  };
+  h.get('opt-pxpipe').checked = true;
+  h.get('opt-pxpipe').onchange();
+  await tick(h);
+  assert.equal(h.get('pxpipe-status').hidden, false);
+  assert.match(h.get('pxpipe-status').textContent, /ready.*gemini-4-neon/);
+
+  // Auto-serve pre-send grace: if draft is non-empty on first poll with a stale reply (0 READ_FILEs), wait instead of stopping
+  let polls = 0;
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') {
+      polls++;
+      return { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'stale1', requests: [], files: [], replyText: 'Old reply', originalTask: 'Task', tokenUsage: { used: 10000, limit: 1000000, source: 'page' }, draftNonEmpty: true };
+    }
+    if (msg.type === 'fill') return { ok: true };
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  await startAuto(h);
+  assert.equal(h.get('auto-toggle').checked, true);
+  assert.match(h.get('auto-meta').textContent, /Waiting for draft send/);
+  await h.click('auto-stop');
+
+  // Fill-handoff fills the continuation prompt into the active chat without MY TASK marker
+  const filled = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'fill') { filled.push(msg); return { ok: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  h.get('handoff-prompt').value = 'CONTINUE IN FRESH CHAT';
+  await h.click('fill-handoff');
+  assert.equal(filled.length, 1);
+  assert.equal(filled[0].prompt, 'CONTINUE IN FRESH CHAT');
+  assert.equal(filled[0].appendTaskMarker, false);
+});
+
+test('large multi-project workspace uses BFS lazy mode without crashing and still protects secrets', async () => {
+  const tree = {};
+  for (let p = 1; p <= 10; p++) {
+    const prefix = `proj_${String(p).padStart(2, '0')}`;
+    for (let i = 1; i <= 45; i++) tree[`${prefix}/f${i}.js`] = `export const v_${p}_${i} = ${i};\n`;
+    if (p === 1) tree[`${prefix}/secret_cfg.js`] = 'const api_key = "sk-live-supersecret123456";\n';
+  }
+  // 451 files (> EAGER_FILE_LIMIT = 400) -> enters lazy mode cleanly
+  const dir = new Directory('projects_root', tree);
+  const h = harness();
+  await h.link(dir);
+  const rows = h.get('files').querySelectorAll('details.row');
+  assert.equal(rows.length, 451);
+  // Select All on >300 unhydrated files warns instead of hanging/leaking
+  await h.click('select-all');
+  assert.match(h.status(), /Narrow the list with Filter first/i);
+
+  // Filter down to proj_01 (46 files <= 300) and Select All -> hydrates & skips secret_cfg.js
+  h.get('filter').value = 'proj_01/';
+  h.get('filter').oninput();
+  await h.click('select-all');
+  const checkedPaths = h.get('files').querySelectorAll('input').filter(b => b.checked).map(b => b.attributes['aria-label']);
+  assert.equal(checkedPaths.length, 45);
+  assert.ok(!checkedPaths.includes('Share proj_01/secret_cfg.js'));
+});
+
+test('LIST_DIR protocol browses folders on demand alongside READ_FILE in Auto-serve', async () => {
+  const dir = new Directory('projects_root', {
+    'alpha/src/main.py': 'print("hi")\n',
+    'alpha/src/util.py': 'x = 1\n',
+    'alpha/node_modules/pkg.js': 'ignored\n',
+    'alpha/.gitignore': 'ignored_dir/\n',
+    'alpha/ignored_dir/secret.py': 'nope\n',
+    'beta/README.md': '# Beta\n'
+  });
+  const h = harness();
+  await h.link(dir);
+
+  // Verify dirRequests normalization
+  const parsedDirs = h.context.promptFs.dirRequests([
+    'LIST_DIR: .',
+    'LIST_DIR: ./alpha/src/',
+    'LIST_DIR: alpha\\src (check files)'
+  ].join('\n'));
+  assert.deepEqual([...parsedDirs], ['.', 'alpha/src']);
+
+  const fills = [];
+  let step = 0;
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') {
+      if (step === 0) return { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'ld1', requests: ['beta/README.md'], dirRequests: ['.', 'alpha/src', 'alpha/node_modules', 'alpha/ignored_dir'], files: [], replyText: 'LIST_DIR: .\nLIST_DIR: alpha/src\nREAD_FILE: beta/README.md', originalTask: 'Explore workspace', tokenUsage: { used: 5000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+      return { generating: false, hasReply: true, replyId: 2, replyFingerprint: 'ld2', requests: [], dirRequests: [], files: [], replyText: 'Explored!', originalTask: 'Explore workspace', tokenUsage: { used: 7000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+    }
+    if (msg.type === 'fill') { fills.push(msg); step++; return { ok: true, sent: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  await startAuto(h);
+  assert.equal(fills.length, 1);
+  assert.match(fills[0].prompt, /DIRECTORY LISTINGS:/);
+  assert.match(fills[0].prompt, /DIR: \. \(2 entries\)/);
+  assert.match(fills[0].prompt, /alpha\//);
+  assert.match(fills[0].prompt, /beta\//);
+  assert.match(fills[0].prompt, /DIR: alpha\/src \(2 entries\)/);
+  assert.match(fills[0].prompt, /main\.py/);
+  assert.match(fills[0].prompt, /FILE: beta\/README\.md/);
+  assert.match(fills[0].prompt, /UNAVAILABLE REQUESTED DIRECTORIES/);
+  assert.match(fills[0].prompt, /alpha\/node_modules/);
+  assert.match(fills[0].prompt, /alpha\/ignored_dir/);
+});
+
+test('auto-serve settles requests after generation so a mid-stream truncated READ_FILE path is never sent early', async () => {
+  const dir = new Directory('projects_root', {
+    'deadlock-curiosity-advisor/src/main.py': 'print("full")\n'
+  });
+  const h = harness();
+  await h.link(dir);
+  const statuses = [
+    { generating: true, hasReply: true, replyId: 1, replyFingerprint: 'g1', requests: [], dirRequests: [], files: [], replyText: 'Thinking...', originalTask: 'Audit', tokenUsage: { used: 100000, limit: 1000000, source: 'page' }, draftNonEmpty: false },
+    // Stop flickers off while last line is still flushing ("deadlock-cu")
+    { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'partial1', requests: ['deadlock-cu'], dirRequests: [], files: [], replyText: 'READ_FILE: deadlock-cu', originalTask: 'Audit', tokenUsage: { used: 100000, limit: 1000000, source: 'page' }, draftNonEmpty: false },
+    // 1.5s later full line has flushed
+    { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'full1', requests: ['deadlock-curiosity-advisor/src/main.py'], dirRequests: [], files: [], replyText: 'READ_FILE: deadlock-curiosity-advisor/src/main.py', originalTask: 'Audit', tokenUsage: { used: 100000, limit: 1000000, source: 'page' }, draftNonEmpty: false },
+    // Next poll confirms unchanged full1 -> sends!
+    { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'full1', requests: ['deadlock-curiosity-advisor/src/main.py'], dirRequests: [], files: [], replyText: 'READ_FILE: deadlock-curiosity-advisor/src/main.py', originalTask: 'Audit', tokenUsage: { used: 100000, limit: 1000000, source: 'page' }, draftNonEmpty: false }
+  ];
+  let idx = 0;
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return statuses[Math.min(idx++, statuses.length - 1)];
+    if (msg.type === 'fill') { fills.push(msg); return { ok: true, sent: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  await startAuto(h); // poll 0: generating: true
+  assert.equal(fills.length, 0);
+  await h.context.promptFs.autoStep(); await tick(h); // poll 1: partial "deadlock-cu" -> settles, does NOT send!
+  assert.equal(fills.length, 0);
+  await h.context.promptFs.autoStep(); await tick(h); // poll 2: fingerprint changed to full1 -> settles 1 poll!
+  assert.equal(fills.length, 0);
+  await h.context.promptFs.autoStep(); await tick(h); // poll 3: full1 unchanged -> sends complete file!
+  assert.equal(fills.length, 1);
+  assert.match(fills[0].prompt, /FILE: deadlock-curiosity-advisor\/src\/main\.py/);
+  assert.doesNotMatch(fills[0].prompt, /deadlock-cu \(not in folder\)/);
 });
 
 (async () => {

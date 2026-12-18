@@ -4,7 +4,7 @@
 (() => {
   const promptFs = globalThis.promptFs = globalThis.promptFs || {};
   const LIMIT = 2_000_000, FILE_LIMIT = 500_000, SCAN_LIMIT = 25_000_000;
-  const excluded = /^(node_modules|\.git|dist|build|\.next|\.vscode|coverage|vendor|\.prompt-fs-backups)$/i;
+  const excluded = /^(node_modules|\.git|dist|build|\.next|\.vscode|coverage|vendor|\.prompt-fs-backups|\.venv|venv|__pycache__|target)$/i;
   const sensitive = /(^|\/)(\.env(?:\..*)?|.*\.(pem|key|p12|pfx)|credentials(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|package-lock\.json|yarn\.lock)$/i;
   const secret = /-----BEGIN .*PRIVATE KEY-----|(?:api[_-]?key|secret|password|access[_-]?token)["']?\s*[=:]\s*["']?[^\s"']{12,}|\b(?:ghp_|sk_live_|sk-|AKIA)[A-Za-z0-9_-]{12,}/i;
   const extension = /\.(html|css|scss|js|mjs|cjs|jsx|ts|tsx|json|py|md|txt|yaml|yml|toml|rs|go|java|vue|svelte|sql)$/i;
@@ -113,6 +113,26 @@
     }
     return { text: out.join('\n'), start, end, total };
   }
-  const onlyRequests = text => { const lines = String(text).split('\n').filter(l => l.trim()); return lines.length > 0 && lines.every(l => REQUEST.test(l)); };
-  Object.assign(promptFs, { fileRequests, parseRequestSpec, sliceLines, onlyRequests, LIMIT, FILE_LIMIT, SCAN_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, headerPath, validateFiles, parse });
+  function dirPathCheck(path) {
+    if (path === '.') return '.';
+    return pathCheck(path);
+  }
+  const DIR_REQUEST = /^\s*(?:[-*•]\s*)?[`"']?LIST_DIR:\s*[`"']?(.+?)[`"']?\s*$/i;
+  function dirRequests(text, max = 20) {
+    const dirs = [];
+    for (const line of String(text).replace(/\r\n/g, '\n').split('\n')) {
+      const match = line.match(DIR_REQUEST);
+      let p = match?.[1]?.trim();
+      if (!p) continue;
+      const annotated = p.match(/^(.+?)\s+(?:\([^)]*\)|[—–].*|#.*)$/i);
+      if (annotated && annotated[1].trim()) p = annotated[1].trim();
+      p = p.replace(/\\/g, '/').replace(/^[`"']|[`"']$/g, '').trim();
+      if (/^(?:\.\/?|\.?\/+|\/+)$/.test(p)) p = '.';
+      else p = p.replace(/^(?:\.\/|\/)+/, '').replace(/\/+$/, '').trim();
+      if (p && !dirs.includes(p) && dirs.length < max) dirs.push(p);
+    }
+    return dirs;
+  }
+  const onlyRequests = text => { const lines = String(text).split('\n').filter(l => l.trim()); return lines.length > 0 && lines.every(l => REQUEST.test(l) || DIR_REQUEST.test(l)); };
+  Object.assign(promptFs, { fileRequests, dirRequests, dirPathCheck, parseRequestSpec, sliceLines, onlyRequests, LIMIT, FILE_LIMIT, SCAN_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, headerPath, validateFiles, parse });
 })();

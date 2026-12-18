@@ -7,7 +7,7 @@
   globalThis.promptFsAgent = true;
   const {
     LIMIT, bytes, headerPath, validateFiles, parse, deletePath,
-    detectLatestReply, filesFromReply, fileRequests,
+    detectLatestReply, filesFromReply, fileRequests, dirRequests,
     readTokenUsage, extractOriginalTask, extractLatestReplyText, extractRequestText, detectReplyError,
     estimateChatTokens, isGenerating
   } = globalThis.promptFs;
@@ -316,11 +316,13 @@
     const scope = detectLatestReply(document);
     if (!replyIds.has(scope)) replyIds.set(scope, nextReplyId++);
     // The AI may ask to see files (READ_FILE: path) as well as, or instead of, changing some.
-    const requests = fileRequests(extractRequestText(scope));
+    const reqText = extractRequestText(scope);
+    const requests = fileRequests(reqText);
+    const dirs = dirRequests ? dirRequests(reqText) : [];
     let files = [];
     try { files = filesFromReply(scope, { parse, headerPath, validateFiles, inventoryPaths }); }
-    catch (error) { if (!requests.length) throw error; }
-    return { files, requests, replyId: replyIds.get(scope) };
+    catch (error) { if (!requests.length && !dirs.length) throw error; }
+    return { files, requests, dirRequests: dirs, replyId: replyIds.get(scope) };
   }
 
   // Complete code blocks inside the current page selection, or the selected text.
@@ -373,8 +375,15 @@
     }
   }
 
+  function siteDefaultTokenLimit() {
+    const host = (location?.hostname || '').toLowerCase();
+    if (host === 'claude.ai') return 200_000;
+    if (host === 'chatgpt.com' || host === 'chat.openai.com' || host === 'chat.deepseek.com' || host === 'chat.mistral.ai') return 128_000;
+    return 1_000_000;
+  }
+
   function status(inventoryPaths = []) {
-    const tokenUsage = readTokenUsage(document) || { used: estimateChatTokens(document), limit: 1_000_000, source: 'estimated' };
+    const tokenUsage = readTokenUsage(document) || { used: estimateChatTokens(document), limit: siteDefaultTokenLimit(), source: 'estimated' };
     const originalTask = extractOriginalTask(document);
     const draftNonEmpty = getDraftNonEmpty();
     let scope = null;
@@ -408,19 +417,23 @@
     }
     if (!replyIds.has(scope)) replyIds.set(scope, nextReplyId++);
     const fullText = extractLatestReplyText(scope);
-    const requests = fileRequests(extractRequestText(scope));
-    const replyError = requests.length ? '' : detectReplyError(scope);
+    const reqText = extractRequestText(scope);
+    const requests = fileRequests(reqText);
+    const dirs = dirRequests ? dirRequests(reqText) : [];
+    const replyError = (requests.length || dirs.length) ? '' : detectReplyError(scope);
     let files = [];
     try { files = filesFromReply(scope, { parse, headerPath, validateFiles, inventoryPaths }); } catch {}
     const replyText = fullText.length <= 12000
       ? fullText
       : `${fullText.slice(0, 4000)}\n...\n${fullText.slice(-8000)}`;
+    const fpKeys = [...requests, ...dirs.map(d => 'DIR:' + d)];
     return {
       generating,
       hasReply: true,
       replyId: replyIds.get(scope),
-      replyFingerprint: fingerprintReply(requests, fullText),
+      replyFingerprint: fingerprintReply(fpKeys, fullText),
       requests,
+      dirRequests: dirs,
       files,
       replyText,
       replyError: files.length ? '' : replyError,

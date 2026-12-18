@@ -64,7 +64,7 @@ summary:hover { color: var(--ink); }
 .toolbar button, .small { flex: 1; padding: 6px 9px; font-size: 12px; }
 #files, #changes, #requests { max-height: 50vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); }
 #files:empty::before { content: "No files yet. Link a folder to list them."; display: block; padding: 10px; color: var(--muted); }
-.row { margin: 0; border-top: 1px solid var(--line); }
+.row { margin: 0; border-top: 1px solid var(--line); content-visibility: auto; contain-intrinsic-size: auto 28px; }
 .row:first-child { border-top: 0; }
 .row > summary { display: flex; align-items: center; gap: 8px; padding: 6px 10px; color: var(--ink); font-weight: 400; border-radius: 0; }
 .request { display: flex; align-items: center; gap: 8px; padding: 6px 10px; cursor: pointer; }
@@ -72,6 +72,8 @@ summary:hover { color: var(--ink); }
 #requests-pane { margin-top: 10px; }
 #requests-pane h2 { margin: 0 0 6px; font-size: 13px; }
 .row > summary::marker { content: ""; }
+.row > summary::after { content: "▸"; flex: none; color: var(--muted); font-size: 11px; margin-left: 2px; }
+.row[open] > summary::after { content: "▾"; }
 .row input[type=checkbox] { margin: 0; accent-color: var(--ink); width: 15px; height: 15px; flex: none; }
 .path { font: 12px/1.35 var(--mono); overflow-wrap: anywhere; flex: 1; }
 .chip { flex: none; font: 600 11px/1 var(--sans); padding: 3px 6px; border-radius: 99px; background: var(--bg); color: var(--muted); border: 1px solid var(--line); }
@@ -82,16 +84,23 @@ summary:hover { color: var(--ink); }
 .options input { margin: 0; accent-color: var(--ink); }
 .stat { flex: none; font: 11px/1 var(--mono); color: var(--muted); }
 pre { margin: 0; padding: 8px 0; max-height: 45vh; overflow: auto; background: var(--bg); border-top: 1px solid var(--line);
-  font: 11.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-pre > span { display: block; padding: 0 10px; }
+  font: 11.5px/1.5 var(--mono); white-space: pre; }
+pre > span { display: block; padding: 0 10px; min-width: max-content; }
 .add { background: var(--add); color: var(--add-ink); }
 .del { background: var(--del); color: var(--del-ink); }
 .gap { color: var(--muted); font-style: italic; }
-.plain { padding: 8px 10px; }
+.plain { padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.status-bar { display: flex; align-items: flex-start; gap: 6px; margin-top: 10px; }
+.status-bar #status { flex: 1; margin: 0; }
+#quick-undo { flex: 0 0 auto; align-self: center; }
+.pxpipe-status { font: 11px/1.2 var(--mono); color: var(--muted); padding: 2px 6px; border-radius: 99px; border: 1px solid var(--line); background: var(--bg); }
+.pxpipe-status[data-state="ready"] { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
+.pxpipe-status[data-state="offline"] { color: var(--bad); background: var(--bad-bg); border-color: transparent; }
+.resend-btn { margin: 6px 10px 8px; padding: 4px 8px; font-size: 11.5px; }
 #review-pane { margin-top: 10px; }
 #review-pane h2 { margin: 0 0 6px; font-size: 13px; }
-.review-actions { display: flex; gap: 6px; margin-top: 8px; }
-.review-actions #write, .review-actions #copy-handoff { flex: 1; }
+.review-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.review-actions #write, .review-actions #copy-handoff, .review-actions #send-requests { flex: 1; }
 .auto-pane { margin-top: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); display: grid; gap: 6px; }
 .auto-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .auto-toggle-label { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; cursor: pointer; margin-right: auto; }
@@ -110,6 +119,4 @@ pre > span { display: block; padding: 0 10px; }
 #target-state { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
 textarea { display: block; width: 100%; height: 96px; margin-bottom: 6px; resize: vertical; padding: 8px 10px; color: var(--ink);
   background: var(--raised); border: 1px solid var(--line); border-radius: 8px; font: 12px/1.45 var(--mono); }
-.footer { display: flex; justify-content: space-between; gap: 6px; padding-top: 10px; border-top: 1px solid var(--line); }
-#exit { color: var(--bad); }
 @media (prefers-reduced-motion: no-preference) { button, summary { transition: background-color .12s, border-color .12s, opacity .12s; } }

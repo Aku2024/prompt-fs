@@ -5,11 +5,14 @@
 (() => {
   'use strict';
   const promptFs = globalThis.promptFs, sites = globalThis.promptFsSites;
-  const { LIMIT, FILE_LIMIT, SCAN_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, parse, parseRequestSpec, sliceLines } = promptFs;
+  const { LIMIT, FILE_LIMIT, SCAN_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, dirPathCheck, parse, parseRequestSpec, sliceLines } = promptFs;
   const BACKUP_LIMIT = 20_000_000, AUTO_POLL_MS = 1500, MAX_AUTO_ROUNDS = 100, PXPIPE_BRIDGE_URL = 'http://127.0.0.1:47822';
-  let dir = null, busy = false, review = [], inventory = [], baseline = new Map(), history = [];
+  const EAGER_FILE_LIMIT = 400, MAX_INDEX_FILES = 3000, MAX_SCAN_DIRS = 3000, MAX_SCAN_ENTRIES = 50000, MAX_DEPTH = 20, SELECT_ALL_HYDRATE_LIMIT = 300, DIR_LIST_LIMIT = 200;
+  let dir = null, busy = false, review = [], inventory = [], inventoryByKey = new Map(), cachedInventoryPaths = [], baseline = new Map(), history = [];
+  let workspaceMode = 'eager', scanTruncated = false, truncatedDirs = [];
   let stagedReply = null, needsReconnect = false, requests = [];
-  let autoState = 'idle', autoTabId = null, autoRunId = 0, autoTimer = null, autoInFlight = false;
+  let autoState = 'idle', autoTabId = null, autoTabHost = '', autoPhase = '', autoSentCount = 0, autoJustStarted = false;
+  let autoRunId = 0, autoTimer = null, autoInFlight = false;
   let autoRounds = 0, handledReplies = new Set(), deferredRequests = [], sentFiles = new Map();
   let seenRequestKeys = new Set(), lastTokenUsage = null, lastOriginalTask = '', lastReplyText = '';
   const h = (tag, attrs = {}, ...kids) => {
@@ -47,8 +50,13 @@
     h('textarea', { id: 'handoff-prompt', 'aria-label': 'Fresh-chat continuation prompt' }),
     h('div', { className: 'review-actions' },
       h('button', { id: 'copy-handoff', className: 'primary', text: 'Copy continuation prompt' }),
+      h('button', { id: 'fill-handoff', className: 'small', text: 'Fill into chat' }),
       h('button', { id: 'close-handoff', text: 'Dismiss' })));
   handoffPaneEl.hidden = true;
+  const quickUndoBtn = h('button', { id: 'quick-undo', className: 'small', hidden: '', text: 'Undo' });
+  quickUndoBtn.hidden = true;
+  const pxpipeStatusEl = h('span', { id: 'pxpipe-status', className: 'pxpipe-status', hidden: '' });
+  pxpipeStatusEl.hidden = true;
   document.body.append(
     h('header', { id: 'drag' },
       h('h1', { text: 'prompt-fs' }), h('span', { id: 'folder-name' })),
@@ -69,14 +77,18 @@
           autoStopBtn,
           h('button', { id: 'build-handoff', className: 'small', text: 'Fresh-chat prompt' })),
         h('div', { id: 'auto-meta', className: 'auto-meta', text: 'Auto-serve off' })),
+      h('div', { className: 'status-bar' },
+        h('div', { id: 'status', role: 'status', 'aria-live': 'polite', text: 'Link your project folder to start.' }),
+        quickUndoBtn),
       h('div', { id: 'requests-pane', hidden: '' }, h('h2', { text: 'The AI asked to see these files' }), h('div', { id: 'requests' }),
         h('div', { className: 'review-actions' },
-          h('button', { id: 'send-requests', className: 'primary', text: 'Send requested files' }), h('button', { id: 'skip-requests', text: 'Skip' }))),
+          h('button', { id: 'send-requests', className: 'primary', text: 'Send requested files' }),
+          h('button', { id: 'send-requests-auto', className: 'small', text: 'Send & resume auto' }),
+          h('button', { id: 'skip-requests', text: 'Skip' }))),
       h('div', { id: 'review-pane', hidden: '' }, h('h2', { text: 'Changes in the latest reply' }), h('div', { id: 'changes' }),
         h('div', { className: 'review-actions' },
           h('button', { id: 'write', className: 'primary', text: 'Save files' }), h('button', { id: 'cancel', text: 'Discard' }))),
       handoffPaneEl,
-      h('div', { id: 'status', role: 'status', 'aria-live': 'polite', text: 'Link your project folder to start.' }),
       h('details', { id: 'context-files' }, h('summary', {}, h('span', { id: 'context-summary', text: 'Files to share' })),
         h('div', { className: 'toolbar' },
           h('input', { id: 'filter', type: 'search', placeholder: 'Filter files', 'aria-label': 'Filter files' })),
@@ -88,8 +100,9 @@
         h('div', { className: 'options' },
           h('label', {}, h('input', { id: 'opt-gitignore', type: 'checkbox' }), 'Skip .gitignore files'),
           h('label', {}, h('input', { id: 'opt-tree', type: 'checkbox' }), 'Send folder tree'),
-          h('label', { title: 'Render selected files to PNG pages via local pxpipe-bridge (npm run pxpipe-bridge). READ_FILE spot-checks still send exact text.' },
-            h('input', { id: 'opt-pxpipe', type: 'checkbox' }), 'Compress with pxpipe (PNG)')),
+          h('label', { title: 'Render selected files to PNG pages via local pxpipe-bridge (scripts/install-pxpipe-bridge.bat or npm run pxpipe-bridge). READ_FILE spot-checks still send exact text.' },
+            h('input', { id: 'opt-pxpipe', type: 'checkbox' }), 'Compress with pxpipe (PNG)'),
+          pxpipeStatusEl),
         h('div', { id: 'files' })),
       h('details', { id: 'advanced' }, h('summary', {}, h('span', { text: 'More tools' })),
         group('Undo and backups', h('div', { className: 'actions' },
@@ -107,10 +120,11 @@
           h('button', { id: 'forget', text: 'Forget folder and history', title: 'Remove the saved folder access, undo history and backups from this browser' }))))));
   const $ = id => root.getElementById(id);
   // Status tone: errors come from failed actions; success and warnings are read from the message.
-  const say = (text, tone) => {
+  const say = (text, tone, { showUndo = false } = {}) => {
     tone ??= /^(Applied|Added|Copied|Original file contents restored|Found \d)/.test(text) ? 'ok'
       : /failed|incomplete|blocked|conflict|changed since|refused|exceeds|Cannot|No supported|still generating|newest message is your prompt/i.test(text) ? 'warn' : 'info';
     $('status').textContent = text; $('status').setAttribute('data-tone', tone);
+    quickUndoBtn.hidden = !showUndo;
   };
   // The three steps show what is done and highlight the next one to press.
   function refreshSteps() {
@@ -122,8 +136,11 @@
     $('link-hint').textContent = dir ? dir.name : 'Choose…';
     if (dir) document.title = 'prompt-fs: ' + dir.name;
     const tokens = inventory.reduce((sum, f) => sum + (f.check?.checked ? f.tokens || 0 : 0), 0);
-    $('send-hint').textContent = !dir ? '' : selected ? `${selected} file${selected === 1 ? '' : 's'} · ~${formatTokens(tokens)} tok` : 'none selected';
-    $('send-hint').title = selected ? `About ${tokens.toLocaleString()} tokens of file contents` : '';
+    const checkedLazy = inventory.some(f => f.check?.checked && f.tokens == null);
+    const pxTag = $('opt-pxpipe').checked ? ' (pxpipe PNG)' : '';
+    const tokText = tokens === 0 && checkedLazy ? '' : ` · ~${formatTokens(tokens)} tok`;
+    $('send-hint').textContent = !dir ? '' : selected ? `${selected} file${selected === 1 ? '' : 's'}${tokText}${pxTag}` : 'none selected';
+    $('send-hint').title = selected ? (tokens === 0 && checkedLazy ? `${selected} file(s) selected (lazy mode)${pxTag}` : `About ${tokens.toLocaleString()} raw tokens of file contents${pxTag}`) : '';
     $('latest-hint').textContent = reviewing ? 'reviewing' : '';
     $('folder-name').textContent = dir ? '/ ' + dir.name : '';
   }
@@ -215,7 +232,34 @@
       return true;
     } catch (e) { console.warn('prompt-fs could not save its session:', e); return false; }
   }
+  async function checkPxpipeHealth() {
+    if (!$('opt-pxpipe').checked) {
+      pxpipeStatusEl.hidden = true;
+      return false;
+    }
+    pxpipeStatusEl.hidden = false;
+    pxpipeStatusEl.textContent = 'checking…';
+    pxpipeStatusEl.removeAttribute('data-state');
+    try {
+      const res = await fetch(PXPIPE_BRIDGE_URL + '/health');
+      const data = await res.json();
+      if (res.ok && data?.ok) {
+        pxpipeStatusEl.textContent = `ready · ${data.model || 'pxpipe'}`;
+        pxpipeStatusEl.setAttribute('data-state', 'ready');
+        pxpipeStatusEl.title = `pxpipe-bridge ${data.version || ''} running on ${PXPIPE_BRIDGE_URL}`;
+        return true;
+      }
+    } catch {}
+    pxpipeStatusEl.textContent = 'offline';
+    pxpipeStatusEl.setAttribute('data-state', 'offline');
+    pxpipeStatusEl.title = 'Start pxpipe-bridge via scripts/install-pxpipe-bridge.bat or npm run pxpipe-bridge in prompt-fs';
+    return false;
+  }
   async function loadSession() {
+    try {
+      const savedThreshold = (await store?.get('prefs:auto-threshold'))?.['prefs:auto-threshold'];
+      if (Number.isFinite(Number(savedThreshold)) && Number(savedThreshold) > 0) $('auto-threshold').value = String(savedThreshold);
+    } catch {}
     let saved = null;
     try { saved = await promptFs.store.get('session'); } catch {}
     if (saved?.version === 1) {
@@ -226,52 +270,197 @@
         dir = saved.dir;
         const prefs = await loadPrefs(dir.name);
         $('opt-gitignore').checked = prefs.gitignore ?? true; $('opt-tree').checked = prefs.tree ?? true; $('opt-pxpipe').checked = prefs.pxpipe ?? false;
+        if ($('opt-pxpipe').checked) checkPxpipeHealth();
         restoreSelection = prefs.selected || null;
         let access = 'prompt'; try { access = await dir.queryPermission({ mode: 'readwrite' }); } catch {}
-        if (access === 'granted') { try { await scanContext(); say(`Reconnected to ${dir.name}.`, 'ok'); } catch (e) { say(e.message, 'error'); } }
-        else { needsReconnect = true; say(`Click Reconnect folder to restore access to ${dir.name}. Your undo history was kept.`, 'info'); }
+        if (access === 'granted') {
+          try {
+            await scanContext();
+            $('context-files').open = inventory.length > 0;
+            say(`Reconnected to ${dir.name}.${inventory.some(f => f.flag) ? ' Possible secrets start unticked.' : ''}`, 'ok');
+          } catch (e) { say(e.message, 'error'); }
+        } else { needsReconnect = true; say(`Click Reconnect folder to restore access to ${dir.name}. Your undo history was kept.`, 'info'); }
       }
       if (history.some(batch => batch.state === 'recovery')) say('A save was interrupted last time. Open More tools and use Undo last batch, or download backups.', 'warn');
     }
     updateUndoLabel(); refreshSteps(); updateChatState();
   }
 
+  async function hydrateFile(f) {
+    if (f.content !== null) return f.content;
+    const file = f.handle ? await f.handle.getFile() : null;
+    let content;
+    if (file) content = await fileText(file, f.path);
+    else {
+      content = await read(f.path);
+      if (content === null) throw Error('File no longer exists: ' + f.path);
+    }
+    f.content = content;
+    f.flag = secret.test(content);
+    f.tokens = estimateTokens(content);
+    if (f.statEl) f.statEl.textContent = formatTokens(f.tokens);
+    if (f.flag && f.summaryEl && !f.secretChipEl) {
+      f.secretChipEl = h('span', { className: 'chip secret', text: 'possible secret', title: 'Looks like it contains a key or password. Review before sharing.' });
+      if (f.statEl && f.summaryEl.insertBefore) f.summaryEl.insertBefore(f.secretChipEl, f.statEl);
+      else f.summaryEl.append(f.secretChipEl);
+    }
+    return content;
+  }
+
   async function scanContext() {
-    await permission(); const nextInventory = [], useGitignore = $('opt-gitignore').checked; let total = 0, count = 0, skipped = 0, ignored = 0;
-    const selected = new Set((restoreSelection ?? inventory.filter(f => f.check?.checked).map(f => f.path)).map(pathKey)); restoreSelection = null;
-    async function walk(handle, prefix = '', depth = 0, rules = []) {
-      if (depth > 20) throw Error('Directory depth limit reached; link a smaller folder.');
-      const entries = [];
-      for await (const pair of handle.entries()) { if (++count > 10000) throw Error('Project exceeds 10,000 entries; link a smaller folder.'); entries.push(pair); }
-      const gitignore = useGitignore && entries.find(([name, entry]) => name === '.gitignore' && entry.kind === 'file');
-      if (gitignore) { try { rules = [...rules, compileIgnore(await (await gitignore[1].getFile()).text(), prefix)]; } catch {} }
-      for (const [name, entry] of entries) {
-        const path = prefix + name;
-        if (excluded.test(name) || sensitive.test(path)) { skipped++; continue; }
-        if (rules.length && isIgnored(path, entry.kind === 'directory', rules)) { ignored++; continue; }
-        if (entry.kind === 'directory') { await walk(entry, path + '/', depth + 1, rules); continue; }
-        if (!extension.test(name)) { skipped++; continue; }
-        const file = await entry.getFile();
-        if (file.size > FILE_LIMIT || total + file.size > SCAN_LIMIT) { skipped++; continue; }
-        let content; try { content = await fileText(file, path); } catch { skipped++; continue; }
-        total += file.size; nextInventory.push({ path, content, flag: secret.test(content) });
+    await permission();
+    const useGitignore = $('opt-gitignore').checked;
+    let count = 0, skipped = 0, ignored = 0, dirsEnqueued = 1;
+    scanTruncated = false;
+    truncatedDirs = [];
+    const selected = new Set((restoreSelection ?? inventory.filter(f => f.check?.checked).map(f => f.path)).map(pathKey));
+    restoreSelection = null;
+
+    // Phase 1: Bounded Breadth-First Search (discovers all top-level project folders first; never throws at 10k entries).
+    const discovered = [];
+    const queue = [{ handle: dir, prefix: '', depth: 0, rules: [] }];
+    let head = 0;
+    while (head < queue.length) {
+      const { handle, prefix, depth, rules: parentRules } = queue[head++];
+      let rules = parentRules;
+      const dirFiles = [], dirSubdirs = [];
+      let gitignoreHandle = null;
+      try {
+        for await (const [name, entry] of handle.entries()) {
+          if (++count > MAX_SCAN_ENTRIES) { scanTruncated = true; break; }
+          if (useGitignore && name === '.gitignore' && entry.kind === 'file') {
+            gitignoreHandle = entry;
+            continue;
+          }
+          const relPath = prefix + name;
+          if (excluded.test(name) || sensitive.test(relPath)) { skipped++; continue; }
+          if (entry.kind === 'directory') {
+            dirSubdirs.push({ name, path: relPath, entry });
+          } else {
+            if (!extension.test(name)) { skipped++; continue; }
+            dirFiles.push({ name, path: relPath, entry });
+          }
+        }
+      } catch {
+        continue;
+      }
+      if (gitignoreHandle) {
+        try { rules = [...rules, compileIgnore(await (await gitignoreHandle.getFile()).text(), prefix)]; } catch {}
+      }
+      dirFiles.sort((a, b) => a.name.localeCompare(b.name));
+      dirSubdirs.sort((a, b) => a.name.localeCompare(b.name));
+
+      for (const f of dirFiles) {
+        if (rules.length && isIgnored(f.path, false, rules)) { ignored++; continue; }
+        if (discovered.length >= MAX_INDEX_FILES) { scanTruncated = true; continue; }
+        discovered.push({ path: f.path, handle: f.entry, content: null, flag: null, tokens: null, invalid: false, _secretWarned: false });
+      }
+      for (const d of dirSubdirs) {
+        if (rules.length && isIgnored(d.path, true, rules)) { ignored++; continue; }
+        if (depth + 1 > MAX_DEPTH || dirsEnqueued >= MAX_SCAN_DIRS || scanTruncated || discovered.length >= MAX_INDEX_FILES) {
+          scanTruncated = true;
+          if (truncatedDirs.length < 200) truncatedDirs.push(d.path);
+          continue;
+        }
+        dirsEnqueued++;
+        queue.push({ handle: d.entry, prefix: d.path + '/', depth: depth + 1, rules });
       }
     }
-    await walk(dir); inventory = nextInventory; $('files').replaceChildren();
-    for (const f of inventory) {
-      const check = h('input', { type: 'checkbox', 'aria-label': 'Share ' + f.path }); check.checked = selected.has(pathKey(f.path)) && !f.flag; f.check = check;
-      check.onclick = event => event.stopPropagation();
-      check.onchange = updateContextLabel;
-      f.tokens = estimateTokens(f.content);
-      f.row = h('details', { className: 'row' }, h('summary', { title: 'Click to preview' }, check, h('span', { className: 'path', text: f.path }),
-        f.flag ? h('span', { className: 'chip secret', text: 'possible secret', title: 'Looks like it contains a key or password. Review before sharing.' }) : null,
-        h('span', { className: 'stat', text: formatTokens(f.tokens), title: 'Estimated tokens' })),
-        h('pre', { className: 'plain', text: f.content }));
-      $('files').append(f.row);
+
+    // Phase 2: Eager hydration for normal repos (<= 400 files), lazy hydration for huge multi-project roots.
+    const nextInventory = [];
+    if (discovered.length <= EAGER_FILE_LIMIT && !scanTruncated) {
+      workspaceMode = 'eager';
+      let total = 0;
+      for (const item of discovered) {
+        try {
+          const file = await item.handle.getFile();
+          if (file.size > FILE_LIMIT || total + file.size > SCAN_LIMIT) { skipped++; continue; }
+          const content = await fileText(file, item.path);
+          total += file.size;
+          item.content = content;
+          item.flag = secret.test(content);
+          item.tokens = estimateTokens(content);
+          nextInventory.push(item);
+        } catch {
+          skipped++;
+        }
+      }
+    } else {
+      workspaceMode = 'lazy';
+      for (const item of discovered) {
+        if (selected.has(pathKey(item.path))) {
+          try { await hydrateFile(item); } catch { item.invalid = true; }
+        }
+        nextInventory.push(item);
+      }
     }
+
+    inventory = nextInventory;
+    inventoryByKey = new Map(inventory.map(f => [pathKey(f.path), f]));
+    cachedInventoryPaths = inventory.map(f => f.path);
+    $('files').replaceChildren();
+    const frag = document.createDocumentFragment ? document.createDocumentFragment() : null;
+    const container = frag || $('files');
+    for (const f of inventory) {
+      const check = h('input', { type: 'checkbox', 'aria-label': 'Share ' + f.path });
+      check.checked = selected.has(pathKey(f.path)) && !f.flag && !f.invalid;
+      check.disabled = !!f.invalid;
+      f.check = check;
+      check.onclick = event => event.stopPropagation();
+      check.onchange = async () => {
+        if (check.checked && f.content === null) {
+          try {
+            await hydrateFile(f);
+            if (f.flag && !f._secretWarned) {
+              f._secretWarned = true;
+              check.checked = false;
+              say(`Possible secret in ${f.path}. Click again if you are sure you want to share it.`, 'warn');
+            }
+          } catch (e) {
+            f.invalid = true;
+            check.checked = false;
+            check.disabled = true;
+            say(e.message, 'warn');
+          }
+        }
+        updateContextLabel();
+      };
+      f.statEl = h('span', { className: 'stat', text: f.tokens != null ? formatTokens(f.tokens) : 'lazy', title: f.tokens != null ? 'Estimated tokens' : 'Click to inspect or tick to load' });
+      f.secretChipEl = f.flag ? h('span', { className: 'chip secret', text: 'possible secret', title: 'Looks like it contains a key or password. Review before sharing.' }) : null;
+      f.summaryEl = h('summary', { title: 'Click to preview' }, check, h('span', { className: 'path', text: f.path }), f.secretChipEl, f.statEl);
+      f.row = h('details', { className: 'row' }, f.summaryEl);
+      f.row.ontoggle = async () => {
+        if (f.row.open) {
+          if (!f._pre) {
+            f._pre = h('pre', { className: 'plain', text: f.content !== null ? f.content : 'Loading…' });
+            f.row.append(f._pre);
+          }
+          if (f.content === null) {
+            try {
+              await hydrateFile(f);
+              f._pre.textContent = f.content;
+            } catch (e) {
+              f.invalid = true;
+              f.check.checked = false;
+              f.check.disabled = true;
+              f._pre.textContent = e.message;
+            }
+          }
+        } else if (workspaceMode === 'lazy' && f._pre) {
+          f._pre.remove();
+          f._pre = null;
+        }
+      };
+      container.append(f.row);
+    }
+    if (frag) $('files').append(frag);
     applyFilter(); updateContextLabel();
-    const notes = [skipped && `${skipped} skipped`, ignored && `${ignored} in .gitignore`].filter(Boolean).join(', ');
-    say(`${inventory.length} files found${notes ? ` (${notes})` : ''}. Tick the ones to share.${inventory.some(f => f.flag) ? ' Possible secrets start unticked.' : ''}`);
+    const notes = [skipped && `${skipped} skipped`, ignored && `${ignored} in .gitignore`, scanTruncated && 'large workspace: lazy mode'].filter(Boolean).join(', ');
+    const extra = scanTruncated
+      ? ' Use Filter to pick files, or let the AI explore any subfolder with LIST_DIR: / READ_FILE:.'
+      : (inventory.some(f => f.flag) ? ' Possible secrets start unticked.' : '');
+    say(`${inventory.length} files indexed${notes ? ` (${notes})` : ''}. Tick the ones to share.${extra}`);
   }
   function updateContextLabel() {
     const n = inventory.filter(f => f.check?.checked).length;
@@ -283,20 +472,42 @@
     for (const f of inventory) if (f.row) f.row.hidden = !!q && !f.path.toLowerCase().includes(q);
   }
   $('filter').oninput = applyFilter;
-  $('select-all').onclick = () => { for (const f of inventory) if (!f.row?.hidden && !f.flag) f.check.checked = true; updateContextLabel(); };
+  action('select-all', async () => {
+    const visible = inventory.filter(f => !f.row?.hidden && !f.invalid && !f.check?.disabled);
+    const unhydrated = visible.filter(f => f.content === null);
+    if (unhydrated.length > SELECT_ALL_HYDRATE_LIMIT) {
+      say(`Too many uninspected files (${unhydrated.length}) to Select All safely. Narrow the list with Filter first.`, 'warn');
+      return;
+    }
+    for (const f of unhydrated) {
+      try { await hydrateFile(f); } catch { f.invalid = true; f.check.disabled = true; }
+    }
+    for (const f of visible) if (!f.invalid && !f.flag) f.check.checked = true;
+    updateContextLabel();
+  });
   $('select-none').onclick = () => { for (const f of inventory) if (!f.row?.hidden) f.check.checked = false; updateContextLabel(); };
   action('scan', scanContext);
   action('changed', async () => {
     if (!baseline.size) throw Error('Send files first. Changed then ticks the files you have edited since that send.');
     await scanContext();
-    const edited = inventory.filter(f => baseline.has(pathKey(f.path)) && baseline.get(pathKey(f.path)) !== f.content);
+    const edited = [];
+    for (const f of inventory) {
+      const key = pathKey(f.path);
+      if (!baseline.has(key)) continue;
+      if (f.content === null) { try { await hydrateFile(f); } catch { continue; } }
+      if (baseline.get(key) !== f.content) edited.push(f);
+    }
     for (const f of inventory) f.check.checked = edited.includes(f) && !f.flag;
     updateContextLabel();
     say(edited.length ? `Ticked ${edited.length} file${edited.length === 1 ? '' : 's'} edited since your last send.` : 'No shared files have changed since your last send.', edited.length ? 'ok' : 'info');
   });
   $('opt-gitignore').onchange = () => { if (dir) { savePrefs(dir.name); $('scan').click(); } };
   $('opt-tree').onchange = () => { if (dir) savePrefs(dir.name); refreshSteps(); };
-  $('opt-pxpipe').onchange = () => { if (dir) savePrefs(dir.name); refreshSteps(); };
+  $('opt-pxpipe').onchange = () => { if (dir) savePrefs(dir.name); refreshSteps(); checkPxpipeHealth(); };
+  $('auto-threshold').onchange = () => {
+    const val = Number($('auto-threshold').value);
+    if (store && Number.isFinite(val) && val > 0) store.set({ 'prefs:auto-threshold': val }).catch(() => {});
+  };
   async function pxpipeExport(files) {
     let res;
     try {
@@ -313,11 +524,30 @@
     if (!res.ok || !data?.ok) throw Error('pxpipe export failed: ' + (data?.error || `HTTP ${res.status}`));
     return data;
   }
-  async function prepareContext() {
+  async function loadAndVerifyChosen() {
     const chosen = inventory.filter(f => f.check.checked);
     if (!chosen.length) throw Error('Review context and select at least one file first.');
-    for (const f of chosen) if (await read(f.path) !== f.content) throw Error('Context changed: ' + f.path + '. Review context again before sharing.');
-    const tree = $('opt-tree').checked ? folderTree(dir.name, inventory.map(f => f.path)) : null;
+    for (const f of chosen) {
+      if (f.content === null) {
+        await hydrateFile(f);
+        if (f.flag && !f._secretWarned) {
+          f._secretWarned = true;
+          f.check.checked = false;
+          updateContextLabel();
+          throw Error('Possible secret detected in ' + f.path + '. Review and tick it again if you really want to share it.');
+        }
+      } else if (await read(f.path) !== f.content) {
+        throw Error('Context changed: ' + f.path + '. Review context again before sharing.');
+      }
+    }
+    return chosen;
+  }
+  function buildWorkspaceTree() {
+    return $('opt-tree').checked ? folderTree(dir.name, cachedInventoryPaths, 2000, { extraDirs: truncatedDirs, truncated: scanTruncated }) : null;
+  }
+  async function prepareContext() {
+    const chosen = await loadAndVerifyChosen();
+    const tree = buildWorkspaceTree();
     const prompt = buildContext({ folder: dir.name, files: chosen, tree });
     if (bytes(prompt) > LIMIT) throw Error('Context including formatting exceeds 2 MB. Select fewer files.');
     return { chosen, prompt };
@@ -412,12 +642,10 @@
   });
   async function fillChat() {
     if ($('opt-pxpipe').checked) {
-      const chosen = inventory.filter(f => f.check.checked);
-      if (!chosen.length) throw Error('Review context and select at least one file first.');
-      for (const f of chosen) if (await read(f.path) !== f.content) throw Error('Context changed: ' + f.path + '. Review context again before sharing.');
+      const chosen = await loadAndVerifyChosen();
       say(`Compressing ${chosen.length} file${chosen.length === 1 ? '' : 's'} with pxpipe…`, 'info');
       const exported = await pxpipeExport(chosen);
-      const tree = $('opt-tree').checked ? folderTree(dir.name, inventory.map(f => f.path)) : null;
+      const tree = buildWorkspaceTree();
       const prompt = buildPxpipeContext({
         folder: dir.name,
         filePaths: chosen.map(f => f.path),
@@ -460,7 +688,7 @@
   action('fill', fillChat);
   action('send', async () => {
     stopAutoIfActive();
-    await scanContext();
+    if (!inventory.length) await scanContext();
     if (!inventory.some(f => f.check.checked)) { $('context-files').open = true; say('Tick the files you want to share, then press Send files to chat.'); return; }
     await fillChat();
   });
@@ -491,6 +719,20 @@
           diff ? h('span', { className: 'stat', text: `+${diff.added} −${diff.removed}` }) : null,
           h('span', { className: 'chip ' + kind, text: label })),
         diff ? renderDiff(diff) : h('pre', { className: 'plain', text: f.error ? f.error + ' Ask the AI to resend this file with an exact SEARCH, or as a complete file.' : 'No changes.' }));
+      if (f.error || f.conflict) {
+        const resendBtn = h('button', { className: 'small resend-btn', text: 'Ask AI to resend' });
+        resendBtn.onclick = async () => {
+          try {
+            await agent('fill', {
+              prompt: `Please resend FILE: ${f.path} with exact SEARCH/REPLACE blocks matching the current file (or the complete file).`,
+              appendTaskMarker: false
+            });
+            say(`Filled resend request for ${f.path} into chat draft.`, 'ok');
+          } catch (e) { say(e.message, 'error'); }
+        };
+        f.row.append(resendBtn);
+      }
+      if (review.length <= 2 || f.error) f.row.open = true;
       $('changes').append(f.row);
     }
     $('review-pane').hidden = false; updateSaveLabel(); refreshSteps();
@@ -509,27 +751,92 @@
   action('latest', async () => {
     stopAutoIfActive();
     await permission(); clearReview();
-    const { files, replyId, requests: asked = [] } = await agent('latest', { inventoryPaths: inventory.map(f => f.path) });
+    const { files, replyId, requests: asked = [], dirRequests: askedDirs = [] } = await agent('latest', { inventoryPaths: cachedInventoryPaths });
     await stageReplyFiles(files, replyId);
-    if (asked.length) await showRequests(asked);
+    const totalAsked = asked.length + askedDirs.length;
+    if (totalAsked) await showRequests(asked, null, askedDirs);
     const count = review.filter(f => f.check.checked).length, conflicts = review.filter(f => f.conflict).length, failed = review.filter(f => f.error).length;
-    const askedNote = asked.length ? ` The AI also asked to see ${asked.length} file${asked.length === 1 ? '' : 's'}; send them below.` : '';
+    const askedLabel = askedDirs.length
+      ? `${totalAsked} item${totalAsked === 1 ? '' : 's'}`
+      : `${asked.length} file${asked.length === 1 ? '' : 's'}`;
+    const askedNote = totalAsked ? ` The AI also asked to see ${askedLabel}; send them below.` : '';
     if (failed) say(`${failed} edit${failed === 1 ? '' : 's'} couldn't be matched to the current file${count ? `; ${count} other change${count === 1 ? ' is' : 's are'} ready to save` : ''}. Open the file marked "edit failed" for details.` + askedNote, 'warn');
     else if (conflicts) say(`${conflicts} file(s) changed since you shared context. Those files are blocked; send fresh context for them.` + askedNote);
     else if (count) say(`Found ${count} changed file${count === 1 ? '' : 's'} in the latest reply. Check them below, then save.` + askedNote, 'ok');
-    else if (asked.length) say(`The AI asked to see ${asked.length} file${asked.length === 1 ? '' : 's'}. Check the list below, then press Send requested files.`, 'ok');
+    else if (totalAsked) say(`The AI asked to see ${askedLabel}. Check the list below, then press Send requested files.`, 'ok');
     else say('The latest AI files already match your folder. Nothing to save.');
   });
 
-  // ---- READ_FILE requests -----------------------------------------------------
-  // Each requested path is checked against the same safety rules as saving:
-  // sensitive files (keys, .env and so on) are never offered, and possible
-  // secrets start unticked. Nothing is sent until you press the button.
-  async function classifyRequests(asked) {
+  // ---- READ_FILE & LIST_DIR requests -----------------------------------------
+  async function listDirectory(relPath, { maxEntries = DIR_LIST_LIMIT, maxScan = 10000 } = {}) {
+    const useGitignore = $('opt-gitignore').checked;
+    let rules = [];
+    const readIgnore = async (handle, prefix) => {
+      if (!useGitignore) return;
+      try {
+        const fh = await handle.getFileHandle('.gitignore');
+        rules = [...rules, compileIgnore(await (await fh.getFile()).text(), prefix)];
+      } catch {}
+    };
+    let current = dir;
+    await readIgnore(current, '');
+    if (relPath !== '.') {
+      let prefix = '';
+      for (const part of relPath.split('/')) {
+        const nextPath = prefix + part;
+        if (excluded.test(part) || sensitive.test(nextPath)) throw Error('Blocked directory: ' + relPath);
+        if (rules.length && isIgnored(nextPath, true, rules)) throw Error('Ignored by .gitignore: ' + relPath);
+        current = await current.getDirectoryHandle(part);
+        prefix = nextPath + '/';
+        await readIgnore(current, prefix);
+      }
+    }
+    const basePrefix = relPath === '.' ? '' : relPath + '/';
+    const dirs = [], files = [];
+    let scanned = 0, total = 0;
+    for await (const [name, entry] of current.entries()) {
+      if (++scanned > maxScan) break;
+      const entryPath = basePrefix + name;
+      if (excluded.test(name) || sensitive.test(entryPath)) continue;
+      if (rules.length && isIgnored(entryPath, entry.kind === 'directory', rules)) continue;
+      total++;
+      if (entry.kind === 'directory') dirs.push({ name, kind: 'directory' });
+      else files.push({ name, kind: 'file', entry });
+    }
+    dirs.sort((a, b) => a.name.localeCompare(b.name));
+    files.sort((a, b) => a.name.localeCompare(b.name));
+    const combined = [...dirs, ...files].slice(0, maxEntries);
+    const entries = [];
+    for (const item of combined) {
+      if (item.kind === 'directory') { entries.push({ name: item.name, kind: 'directory' }); continue; }
+      let size = null;
+      try { size = (await item.entry.getFile()).size; } catch {}
+      entries.push({ name: item.name, kind: 'file', size });
+    }
+    return { path: relPath, entries, total, truncated: total > entries.length || scanned > maxScan };
+  }
+
+  async function classifyRequests(asked, askedDirs = []) {
     const items = [];
+    for (const rawDir of askedDirs) {
+      const row = { kind: 'dir', spec: rawDir, path: rawDir, dirListing: null, state: 'found', note: '' };
+      try {
+        const norm = dirPathCheck(rawDir);
+        row.path = norm;
+        const listing = await listDirectory(norm);
+        row.dirListing = listing;
+        row.note = `${listing.total} entr${listing.total === 1 ? 'y' : 'ies'}`;
+      } catch (e) {
+        if (e.name === 'NotFoundError') { row.state = 'missing'; row.note = 'not in folder'; }
+        else if (e.name === 'TypeMismatchError') { row.state = 'missing'; row.note = 'not a directory'; }
+        else if (/Ignored by \.gitignore/.test(e.message)) { row.state = 'blocked'; row.note = 'in .gitignore'; }
+        else { row.state = 'blocked'; row.note = /Sensitive/.test(e.message) ? 'sensitive, not sent' : 'unsafe path'; }
+      }
+      items.push(row);
+    }
     for (const rawSpec of asked) {
       const parsed = parseRequestSpec(rawSpec);
-      const row = { spec: parsed.spec, path: parsed.path, startLine: parsed.startLine, endLine: parsed.endLine, content: null, fullContent: null, state: 'found', note: '' };
+      const row = { kind: 'file', spec: parsed.spec, path: parsed.path, startLine: parsed.startLine, endLine: parsed.endLine, content: null, fullContent: null, state: 'found', note: '' };
       try {
         pathCheck(parsed.path);
         const full = await read(parsed.path);
@@ -549,15 +856,16 @@
     return items;
   }
 
-  async function showRequests(asked, preclassified = null) {
+  async function showRequests(asked, preclassified = null, askedDirs = []) {
     clearRequests();
-    const items = preclassified || await classifyRequests(asked);
+    const items = preclassified || await classifyRequests(asked, askedDirs);
     for (const row of items) {
-      row.check = h('input', { type: 'checkbox', 'aria-label': 'Send ' + row.path });
+      const labelText = row.kind === 'dir' ? `LIST_DIR: ${row.path}` : row.path;
+      row.check = h('input', { type: 'checkbox', 'aria-label': 'Send ' + labelText });
       row.check.checked = row.state === 'found'; row.check.disabled = row.state === 'missing' || row.state === 'blocked';
       row.check.onchange = updateRequestLabel;
       const tokens = row.content ? estimateTokens(row.content) : 0;
-      $('requests').append(h('div', { className: 'row' }, h('label', { className: 'request' }, row.check, h('span', { className: 'path', text: row.path }),
+      $('requests').append(h('div', { className: 'row' }, h('label', { className: 'request' }, row.check, h('span', { className: 'path', text: labelText }),
         row.note ? h('span', { className: 'chip ' + (row.state === 'missing' || row.state === 'found' ? 'unchanged' : 'secret'), text: row.note }) : null,
         tokens ? h('span', { className: 'stat', text: formatTokens(tokens), title: 'Estimated tokens' }) : null)));
       requests.push(row);
@@ -565,19 +873,25 @@
     $('requests-pane').hidden = false; updateRequestLabel(); refreshSteps();
   }
   function updateRequestLabel() {
-    const n = requests.filter(r => r.check.checked && !r.check.disabled).length;
-    $('send-requests').textContent = n ? `Send ${n} requested file${n === 1 ? '' : 's'}` : 'Nothing to send';
+    const checked = requests.filter(r => r.check.checked && !r.check.disabled);
+    const hasDir = checked.some(r => r.kind === 'dir');
+    const noun = hasDir ? 'item' : 'file';
+    $('send-requests').textContent = checked.length ? `Send ${checked.length} requested ${noun}${checked.length === 1 ? '' : 's'}` : 'Nothing to send';
   }
   $('skip-requests').onclick = () => { if (busy) return; stopAutoIfActive(); clearRequests(); refreshSteps(); say('Requested files skipped.', 'info'); };
-  action('send-requests', async () => {
+  async function sendCheckedRequests({ autoResume = false } = {}) {
     await permission();
-    const chosen = [];
+    const chosenFiles = [], chosenDirs = [];
     for (const r of requests) {
       if (!r.check.checked || r.check.disabled) continue;
+      if (r.kind === 'dir') {
+        chosenDirs.push(await listDirectory(r.path));
+        continue;
+      }
       const full = await read(r.path); // Fresh copy, in case the file changed since the list was shown.
       if (full === null) throw Error(r.path + ' no longer exists. Click Apply latest reply again.');
       const sliced = r.startLine ? sliceLines(full, r.startLine, r.endLine) : null;
-      chosen.push({
+      chosenFiles.push({
         path: sliced ? `${r.path}:${sliced.start}-${sliced.end}` : r.path,
         filePath: r.path,
         fullContent: full,
@@ -585,20 +899,36 @@
         content: sliced ? sliced.text : full
       });
     }
-    if (!chosen.length) throw Error('Tick at least one requested file, or press Skip.');
-    const prompt = buildContext({ folder: dir.name, files: chosen, followUp: true });
-    if (bytes(prompt) > LIMIT) throw Error('The requested files exceed 2 MB. Untick some of them.');
-    const result = await agent('fill', { prompt });
-    if (result.already) { say('These files are already in the chat draft. Nothing added.', 'info'); return; }
-    // Remember them as shared (for conflict checks and Changed) and tick them for next time.
-    for (const f of chosen) {
+    const totalCount = chosenFiles.length + chosenDirs.length;
+    if (!totalCount) throw Error('Tick at least one requested item, or press Skip.');
+    const prompt = buildContext({ folder: dir.name, files: chosenFiles, dirs: chosenDirs, followUp: true });
+    if (bytes(prompt) > LIMIT) throw Error('The requested items exceed 2 MB. Untick some of them.');
+    const result = await agent('fill', { prompt, autoSend: autoResume });
+    if (result.already) { say('These items are already in the chat draft. Nothing added.', 'info'); return; }
+    if (autoResume && result.sendFailed) throw Error(result.error || 'Could not submit requested items.');
+    for (const f of chosenFiles) {
       baseline.set(pathKey(f.filePath), f.fullContent);
       sentFiles.set(pathKey(f.filePath), f.filePath);
-      const listed = inventory.find(item => pathKey(item.path) === pathKey(f.filePath)); if (listed?.check) listed.check.checked = true;
+      const listed = inventoryByKey.get(pathKey(f.filePath));
+      if (listed) {
+        if (listed.tokens == null && f.fullContent != null) {
+          listed.tokens = estimateTokens(f.fullContent);
+          if (listed.statEl) listed.statEl.textContent = formatTokens(listed.tokens);
+        }
+        if (listed.check) listed.check.checked = true;
+      }
     }
     clearRequests(); updateContextLabel(); await saveSession();
-    say(`Added ${chosen.length} requested file${chosen.length === 1 ? '' : 's'} to your chat draft. Send the message, then use Apply latest reply again.`, 'ok');
-  });
+    if (autoResume) {
+      $('auto-toggle').checked = true;
+      await $('auto-toggle').onchange();
+    } else {
+      const noun = chosenDirs.length ? 'item' : 'file';
+      say(`Added ${totalCount} requested ${noun}${totalCount === 1 ? '' : 's'} to your chat draft. Send the message, then use Apply latest reply again.`, 'ok');
+    }
+  }
+  action('send-requests', () => sendCheckedRequests({ autoResume: false }));
+  action('send-requests-auto', () => sendCheckedRequests({ autoResume: true }));
   action('grab', async () => {
     clearReview(); const { files } = await agent('selectedFiles');
     const manifest = JSON.stringify({ version: 1, files }, null, 2);
@@ -670,7 +1000,7 @@
     for (const f of files) { if (f.content === null) baseline.delete(pathKey(f.path)); else baseline.set(pathKey(f.path), f.content); }
     const stored = await saveSession(); clearReview();
     if (!stored) { say(`Applied ${files.length} file${files.length === 1 ? '' : 's'} to ${batch.folder}.` + unsaved, 'warn'); return; }
-    say(`Applied ${files.length} file${files.length === 1 ? '' : 's'} to ${batch.folder}. Undo and backups are in More tools. Undo history is kept even if you close the panel or restart the browser.`, 'ok');
+    say(`Applied ${files.length} file${files.length === 1 ? '' : 's'} to ${batch.folder}.`, 'ok', { showUndo: true });
   }
   action('apply', applyFiles);
   action('write', async () => {
@@ -705,12 +1035,16 @@
     batch.state = failures.length ? 'recovery' : 'undone'; await saveSession(); clearReview();
     say(failures.length ? 'Undo incomplete in ' + batch.folder + ':\n' + failures.join('\n') + '\nAll recovery snapshots retained. Download backups.' : 'Original file contents restored in ' + batch.folder + '. New files removed; empty directories may remain. Recovery history retained.');
   });
-  // ---- Auto-serve READ_FILE loop & 1M-token handoff -------------------------
+  quickUndoBtn.onclick = () => $('undo').click();
   const SETTLE_POLLS = 2; // require 2 extra consecutive unchanged polls (~3s) before concluding a reply is finished
   let pendingDoneFingerprint = null, pendingDonePolls = 0;
+  let pendingReqFingerprint = null, autoSawGenerating = false;
   function resetPendingDone() {
     pendingDoneFingerprint = null;
     pendingDonePolls = 0;
+  }
+  function resetPendingReq() {
+    pendingReqFingerprint = null;
   }
   function clearAutoTimer() {
     if (autoTimer != null) {
@@ -725,6 +1059,9 @@
     else if (autoState === 'awaiting_wrap_up') parts.push(`Waiting for wrap-up reply (round ${autoRounds})`);
     else if (autoState === 'paused') parts.push(`Paused (round ${autoRounds})`);
     else if (autoState === 'done') parts.push(`Done (round ${autoRounds})`);
+    if ((autoState === 'polling' || autoState === 'awaiting_wrap_up') && autoTabHost) parts.push(autoTabHost);
+    if ((autoState === 'polling' || autoState === 'awaiting_wrap_up') && autoPhase) parts.push(autoPhase);
+    if (autoSentCount > 0) parts.push(`${autoSentCount} sent`);
     if (lastTokenUsage) {
       const limit = lastTokenUsage.limit || DEFAULT_TOKEN_LIMIT;
       const src = lastTokenUsage.source === 'page' ? 'live' : 'est.';
@@ -737,8 +1074,12 @@
     autoRunId++;
     clearAutoTimer();
     resetPendingDone();
+    resetPendingReq();
+    autoSawGenerating = false;
     autoState = nextState;
     autoTabId = null;
+    autoPhase = '';
+    autoJustStarted = false;
     $('auto-toggle').checked = false;
     updateAutoMeta();
     if (message) say(message, tone);
@@ -755,7 +1096,7 @@
     }, AUTO_POLL_MS);
   }
   function pathDisplay(key) {
-    return inventory.find(item => pathKey(item.path) === key)?.path || key;
+    return inventoryByKey.get(key)?.path || key;
   }
   function seedSentFilesFromBaseline() {
     sentFiles.clear();
@@ -797,7 +1138,7 @@
     const stale = () => runId !== autoRunId || (autoState !== 'polling' && autoState !== 'awaiting_wrap_up');
     autoInFlight = true;
     try {
-      const st = await agentOnTab(tabId, 'status', { inventoryPaths: inventory.map(f => f.path) });
+      const st = await agentOnTab(tabId, 'status', { inventoryPaths: cachedInventoryPaths });
       if (stale()) return;
       if (busy) { scheduleAutoPoll(runId); return; }
 
@@ -807,9 +1148,25 @@
       if (st.replyText) lastReplyText = st.replyText;
       updateAutoMeta();
 
-      const fingerprint = st.replyFingerprint || `${st.replyId ?? ''}:${st.requests?.length || 0}:${(st.replyText || '').length}`;
+      const reqs = st.requests || [], dirReqs = st.dirRequests || [];
+      const fingerprint = st.replyFingerprint || `${st.replyId ?? ''}:${reqs.length}:${dirReqs.length}:${(st.replyText || '').length}`;
+      // Pre-send grace: if user enabled Auto-serve while still composing a draft (with no active requests to serve yet),
+      // ignore the stale prior reply and wait for them to send their draft.
+      if (autoJustStarted && st.draftNonEmpty && !st.generating && st.hasReply && !reqs.length && !dirReqs.length) {
+        autoJustStarted = false;
+        handledReplies.add(fingerprint);
+        autoPhase = 'Waiting for draft send…';
+        updateAutoMeta();
+        scheduleAutoPoll(runId);
+        return;
+      }
+      autoJustStarted = false;
       if (st.generating || !st.hasReply || handledReplies.has(fingerprint)) {
         resetPendingDone();
+        resetPendingReq();
+        if (st.generating) autoSawGenerating = true;
+        autoPhase = st.generating ? 'AI generating…' : (!st.hasReply ? 'Waiting for reply…' : 'Watching…');
+        updateAutoMeta();
         scheduleAutoPoll(runId);
         return;
       }
@@ -823,11 +1180,15 @@
         if (pendingDoneFingerprint !== fingerprint) {
           pendingDoneFingerprint = fingerprint;
           pendingDonePolls = 1;
+          autoPhase = 'Settling…';
+          updateAutoMeta();
           scheduleAutoPoll(runId);
           return;
         }
         if (pendingDonePolls < SETTLE_POLLS) {
           pendingDonePolls += 1;
+          autoPhase = 'Settling…';
+          updateAutoMeta();
           scheduleAutoPoll(runId);
           return;
         }
@@ -852,8 +1213,7 @@
         return;
       }
 
-      const reqs = st.requests || [];
-      if (reqs.length === 0) {
+      if (reqs.length === 0 && dirReqs.length === 0) {
         if (st.replyError) {
           handledReplies.add(fingerprint);
           stopAuto('paused', `Auto-serve paused: chat returned an error (${st.replyError}).`, 'warn');
@@ -862,11 +1222,15 @@
         if (pendingDoneFingerprint !== fingerprint) {
           pendingDoneFingerprint = fingerprint;
           pendingDonePolls = 1;
+          autoPhase = 'Settling…';
+          updateAutoMeta();
           scheduleAutoPoll(runId);
           return;
         }
         if (pendingDonePolls < SETTLE_POLLS) {
           pendingDonePolls += 1;
+          autoPhase = 'Settling…';
+          updateAutoMeta();
           scheduleAutoPoll(runId);
           return;
         }
@@ -880,61 +1244,89 @@
         return;
       }
       resetPendingDone();
+      // If the reply just finished generating, require 1 unchanged poll (~1.5s) before
+      // acting on READ_FILE/LIST_DIR so a still-flushing last line (e.g. "deadlock-cu") is never truncated.
+      if (autoSawGenerating && pendingReqFingerprint !== fingerprint) {
+        pendingReqFingerprint = fingerprint;
+        autoPhase = 'Settling requests…';
+        updateAutoMeta();
+        scheduleAutoPoll(runId);
+        return;
+      }
+      autoSawGenerating = false;
 
       if (autoRounds >= MAX_AUTO_ROUNDS) {
         stopAuto('paused', `Auto-serve paused: reached maximum of ${MAX_AUTO_ROUNDS} rounds.`, 'warn');
         return;
       }
-      const reqKey = JSON.stringify([...new Set(reqs.map(p => pathKey(p)))].sort());
+      const reqKey = JSON.stringify([
+        ...[...new Set(reqs.map(p => 'F:' + pathKey(p)))].sort(),
+        ...[...new Set(dirReqs.map(d => 'D:' + pathKey(d)))].sort()
+      ]);
       if (seenRequestKeys.has(reqKey)) {
-        stopAuto('paused', 'Auto-serve paused: AI repeated a previous file request batch.', 'warn');
+        const dupClassified = await classifyRequests(reqs, dirReqs);
+        if (!stale()) await showRequests(reqs, dupClassified, dirReqs);
+        stopAuto('paused', 'Auto-serve paused: AI repeated a previous request batch.', 'warn');
         return;
       }
 
-      const classified = await classifyRequests(reqs);
+      const classified = await classifyRequests(reqs, dirReqs);
       if (stale()) return;
       if (busy) { scheduleAutoPoll(runId); return; }
 
+      if (autoRounds > 0 && classified.some(r => r.state === 'missing') && pendingReqFingerprint !== fingerprint) {
+        pendingReqFingerprint = fingerprint;
+        autoPhase = 'Settling requests…';
+        updateAutoMeta();
+        scheduleAutoPoll(runId);
+        return;
+      }
+      resetPendingReq();
+
       if (classified.some(r => r.state === 'secret')) {
-        await showRequests(reqs, classified);
+        await showRequests(reqs, classified, dirReqs);
         if (stale()) return;
         stopAuto('paused', 'Auto-serve paused: requested file may contain a secret. Review and send manually below.', 'warn');
         return;
       }
       if (st.draftNonEmpty) {
+        await showRequests(reqs, classified, dirReqs);
+        if (stale()) return;
         stopAuto('paused', 'Auto-serve paused: chat box has unsent draft text.', 'warn');
         return;
       }
 
-      const foundFiles = classified.filter(r => r.state === 'found').map(r => ({
+      const foundFiles = classified.filter(r => r.kind === 'file' && r.state === 'found').map(r => ({
         path: r.startLine ? `${r.path}:${r.startLine}-${r.endLine}` : r.path,
         filePath: r.path,
         fullContent: r.fullContent,
         isSlice: !!r.startLine,
         content: r.content
       }));
-      const unavailable = classified.filter(r => r.state === 'missing' || r.state === 'blocked').map(r => ({ path: r.spec || r.path, reason: r.note }));
-      if (foundFiles.length === 0 && unavailable.length === 0) {
-        stopAuto('paused', 'Auto-serve paused: no sendable files in request.', 'warn');
+      const foundDirs = classified.filter(r => r.kind === 'dir' && r.state === 'found').map(r => r.dirListing);
+      const unavailable = classified.filter(r => r.kind === 'file' && (r.state === 'missing' || r.state === 'blocked')).map(r => ({ path: r.spec || r.path, reason: r.note }));
+      const unavailableDirs = classified.filter(r => r.kind === 'dir' && (r.state === 'missing' || r.state === 'blocked')).map(r => ({ path: r.spec || r.path, reason: r.note }));
+      if (foundFiles.length === 0 && foundDirs.length === 0 && unavailable.length === 0 && unavailableDirs.length === 0) {
+        stopAuto('paused', 'Auto-serve paused: no sendable files or folders in request.', 'warn');
         return;
       }
 
-      const prompt = buildContext({ folder: dir.name, files: foundFiles, followUp: true, unavailable });
+      const prompt = buildContext({ folder: dir.name, files: foundFiles, dirs: foundDirs, followUp: true, unavailable, unavailableDirs });
       if (bytes(prompt) > LIMIT) {
-        await showRequests(reqs, classified);
+        await showRequests(reqs, classified, dirReqs);
         if (stale()) return;
-        stopAuto('paused', 'Auto-serve paused: requested files exceed 2 MB. Select fewer files manually below.', 'warn');
+        stopAuto('paused', 'Auto-serve paused: requested items exceed 2 MB. Select fewer items manually below.', 'warn');
         return;
       }
 
       const thresholdTokens = getThresholdTokens();
       const projectedTokens = tokenUsage.used + estimateTokens(prompt);
       if (projectedTokens >= thresholdTokens) {
-        deferredRequests = [...reqs];
+        deferredRequests = [...reqs, ...dirReqs.map(d => 'LIST_DIR: ' + d)];
         const wrapUp = buildWrapUpPrompt({
           usedTokens: tokenUsage.used,
           limitTokens: tokenUsage.limit || DEFAULT_TOKEN_LIMIT,
-          pendingRequests: reqs,
+          pendingRequests: deferredRequests,
           originalTask: lastOriginalTask
         });
         if (stale()) return;
@@ -956,24 +1348,36 @@
       const fillRes = await agentOnTab(tabId, 'fill', { prompt, autoSend: true, rejectNonEmptyDraft: true });
       if (stale()) return;
       if (fillRes?.draftBlocked) { stopAuto('paused', 'Auto-serve paused: chat box has unsent draft text.', 'warn'); return; }
-      if (fillRes?.sendFailed || !fillRes?.ok) { stopAuto('paused', 'Auto-serve paused: ' + (fillRes?.error || 'could not submit requested files.'), 'warn'); return; }
+      if (fillRes?.sendFailed || !fillRes?.ok) { stopAuto('paused', 'Auto-serve paused: ' + (fillRes?.error || 'could not submit requested items.'), 'warn'); return; }
 
       handledReplies.add(fingerprint);
       seenRequestKeys.add(reqKey);
       autoRounds += 1;
+      autoSentCount += foundFiles.length + foundDirs.length;
+      autoPhase = 'Waiting for reply…';
       for (const f of foundFiles) {
         baseline.set(pathKey(f.filePath), f.fullContent);
         sentFiles.set(pathKey(f.filePath), f.filePath);
-        const listed = inventory.find(item => pathKey(item.path) === pathKey(f.filePath));
-        if (listed?.check) listed.check.checked = true;
+        const listed = inventoryByKey.get(pathKey(f.filePath));
+        if (listed) {
+          if (listed.tokens == null && f.fullContent != null) {
+            listed.tokens = estimateTokens(f.fullContent);
+            if (listed.statEl) listed.statEl.textContent = formatTokens(listed.tokens);
+          }
+          if (listed.check) listed.check.checked = true;
+        }
       }
       updateContextLabel();
       await saveSession();
       if (stale()) return;
       updateAutoMeta();
-      say(foundFiles.length
-        ? `Auto-sent ${foundFiles.length} requested file${foundFiles.length === 1 ? '' : 's'} (round ${autoRounds}). Waiting for reply…`
-        : `Auto-sent unavailable notice for ${unavailable.length} file${unavailable.length === 1 ? '' : 's'} (round ${autoRounds}). Waiting for reply…`, 'ok');
+      const summaryParts = [
+        foundFiles.length && `${foundFiles.length} file${foundFiles.length === 1 ? '' : 's'}`,
+        foundDirs.length && `${foundDirs.length} folder${foundDirs.length === 1 ? '' : 's'}`
+      ].filter(Boolean);
+      say(summaryParts.length
+        ? `Auto-sent ${summaryParts.join(' & ')} (round ${autoRounds}). Waiting for reply…`
+        : `Auto-sent unavailable notice for ${unavailable.length + unavailableDirs.length} item${unavailable.length + unavailableDirs.length === 1 ? '' : 's'} (round ${autoRounds}). Waiting for reply…`, 'ok');
       scheduleAutoPoll(runId);
     } catch (e) {
       if (stale()) return;
@@ -1006,9 +1410,16 @@
       if (!$('auto-toggle').checked) return;
       autoRunId++;
       clearAutoTimer();
+      resetPendingDone();
+      resetPendingReq();
+      autoSawGenerating = false;
       autoTabId = tab.id;
+      autoTabHost = tab.url ? new URL(tab.url).hostname : 'chat tab';
+      autoPhase = 'Watching…';
+      autoJustStarted = true;
       autoState = 'polling';
       autoRounds = 0;
+      autoSentCount = 0;
       handledReplies = new Set();
       deferredRequests = [];
       seenRequestKeys = new Set();
@@ -1017,7 +1428,7 @@
       lastReplyText = '';
       seedSentFilesFromBaseline();
       updateAutoMeta();
-      say(`Auto-serve started on ${tab.url ? new URL(tab.url).hostname : 'chat tab'}. Watching for READ_FILE requests…`, 'info');
+      say(`Auto-serve started on ${autoTabHost}. Watching for READ_FILE requests…`, 'info');
       await pollAutoStep();
     } catch (e) {
       stopAuto('idle', e.message, 'error');
@@ -1046,13 +1457,19 @@
       limitTokens: tokenUsage.limit || DEFAULT_TOKEN_LIMIT
     });
     updateAutoMeta();
-    say('Fresh-chat continuation prompt ready below.', 'ok');
+    say('Fresh-chat continuation prompt ready below.' + (review.length ? ' Save staged changes above before switching chats.' : ''), 'ok');
   });
   action('copy-handoff', async () => {
     const text = $('handoff-prompt').value;
     if (!text.trim()) throw Error('Nothing to copy.');
     await navigator.clipboard.writeText(text);
     say('Copied continuation prompt.', 'ok');
+  });
+  action('fill-handoff', async () => {
+    const text = $('handoff-prompt').value;
+    if (!text.trim()) throw Error('Nothing to fill.');
+    await agent('fill', { prompt: text, appendTaskMarker: false });
+    say('Filled continuation prompt into the current chat draft.', 'ok');
   });
   $('close-handoff').onclick = () => { $('handoff-pane').hidden = true; };
 

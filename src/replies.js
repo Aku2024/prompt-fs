@@ -72,64 +72,72 @@
     return latest;
   }
 
-  function isGenerating(doc = document, scope = null) {
+  function whyGenerating(doc = document, scope = null) {
+    const isVisibleEl = el => isElementVisible(el, false) && !excludedNode(el);
     if (scope) {
-      if (scope.matches?.(STREAMING_SELECTOR) || scope.querySelector?.(STREAMING_SELECTOR)) return true;
+      if (scope.matches?.(STREAMING_SELECTOR) || scope.querySelector?.(STREAMING_SELECTOR)) return 'streaming-attr';
     } else if ([...(doc?.querySelectorAll?.(STREAMING_SELECTOR) || [])].some(node => !excludedNode(node))) {
-      return true;
+      return 'streaming-attr';
     }
-    const isVisibleStop = button =>
-      !button.hidden && !excludedNode(button) && (!button.getClientRects || button.getClientRects().length > 0);
-    if ([...(doc?.querySelectorAll?.(STOP_BUTTON_SELECTOR) || [])].some(isVisibleStop)) return true;
-    const isStopButtonLabel = btn => {
+    for (const btn of doc?.querySelectorAll?.(STOP_BUTTON_SELECTOR) || []) {
+      if (isVisibleEl(btn) && !btn.disabled && btn.getAttribute?.('aria-disabled') !== 'true') return 'stop-selector';
+    }
+    const isStopButtonLabel = (btn, inRunButton = false) => {
+      if (btn.disabled || btn.getAttribute?.('aria-disabled') === 'true') return false;
       const aria = (btn.getAttribute?.('aria-label') || '').trim();
-      if (/\bstop\b/i.test(aria) && !/stop\s+sequence/i.test(aria)) return true;
+      if (/^stop(?:\s+(?:generating|response|streaming|answering))?$/i.test(aria)) return true;
       const cls = String(btn.className ?? btn.getAttribute?.('class') ?? '');
-      if (/\b(?:stoppable|running)\b/i.test(cls)) return true;
-      if (btn.querySelector?.('mat-progress-spinner, [role="progressbar"]')) return true;
+      if (inRunButton && /\b(?:stoppable|running)\b/i.test(cls)) return true;
+      if (inRunButton && btn.querySelector?.('mat-progress-spinner, [role="progressbar"]')) return true;
       const rawText = (btn.innerText || btn.textContent || '').trim();
       if (!rawText || /stop\s+sequence/i.test(rawText)) return false;
       const lines = rawText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      if (lines.some(line => /^stop(?:\s+(?:generating|response|streaming|answering))?$/i.test(line)) ||
-        /(?:^|\s)stop$/i.test(rawText)) return true;
+      if (lines.some(line => /^stop(?:\s+(?:generating|response|streaming|answering))?$/i.test(line))) return true;
       // Handle inline Angular Material icon + label concatenation like "progress_activityStop".
       if (/(?:progress_activity|stop_circle)stop$/i.test(rawText.replace(/\s+/g, ''))) return true;
       for (const child of btn.querySelectorAll?.('span, div, mat-icon') || []) {
         const t = (child.innerText || child.textContent || '').trim();
-        if (/^(?:stop(?:\s+(?:generating|response|streaming|answering))?|progress_activity|stop_circle)$/i.test(t)) return true;
+        if (/^stop(?:\s+(?:generating|response|streaming|answering))?$/i.test(t)) return true;
+        if (inRunButton && /^(?:progress_activity|stop_circle)$/i.test(t)) return true;
       }
       return false;
     };
-    for (const runBtn of doc?.querySelectorAll?.('ms-run-button') || []) {
-      if (excludedNode(runBtn)) continue;
+    const runButtons = [...(doc?.querySelectorAll?.('ms-run-button') || [])].filter(node => !excludedNode(node));
+    for (const runBtn of runButtons) {
       for (const btn of [runBtn, ...(runBtn.shadowRoot ? runBtn.shadowRoot.querySelectorAll('button') : runBtn.querySelectorAll('button'))]) {
-        if (isStopButtonLabel(btn) && isVisibleStop(btn)) return true;
+        if (isStopButtonLabel(btn, true) && isVisibleEl(btn)) return 'ms-run-button';
       }
     }
     for (const btn of doc?.querySelectorAll?.('button') || []) {
-      if (btn.closest?.('ms-chat-turn') || !isVisibleStop(btn)) continue;
-      if (isStopButtonLabel(btn)) return true;
+      if (btn.closest?.('ms-chat-turn, nav, aside') || !isVisibleEl(btn)) continue;
+      if (isStopButtonLabel(btn, false)) return 'button:' + (btn.getAttribute?.('aria-label') || btn.innerText || btn.textContent || '').trim().slice(0, 30);
     }
     if (scope) {
-      const spinners = [...(scope.querySelectorAll?.('mat-progress-spinner, [role="progressbar"], .thinking-indicator') || [])];
-      if (spinners.some(isVisibleStop)) return true;
+      const spinners = [...(scope.querySelectorAll?.('mat-progress-spinner, [role="progressbar"], .thinking-indicator') || [])]
+        .filter(el => !el.closest?.(THOUGHT_SELECTOR));
+      if (spinners.some(isVisibleEl)) return 'scope-spinner';
       for (const el of scope.querySelectorAll?.('span, div, p, button') || []) {
         if (excludedNode(el) || el.closest?.('pre, code') || el.closest?.(THOUGHT_SELECTOR)) continue;
         if (el.children && el.children.length > 0) continue;
-        if (!isVisibleStop(el)) continue;
+        if (!isVisibleEl(el)) continue;
         const txt = (el.innerText || el.textContent || '').trim();
-        if (/^(?:still\s+generating|thinking)(?:\.{3}|…)?$/i.test(txt)) return true;
+        if (/^(?:still\s+generating|thinking)(?:\.{3}|…)?$/i.test(txt)) return 'scope-label:' + txt;
       }
       const scopeText = (scope.innerText || scope.textContent || '').trim();
       const withoutModelHeader = scopeText.replace(/^model\s*(?:[·•]\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?\s*/i, '').trim();
-      if (/^(?:thinking|thought)(?:\.{3}|…)?(?:\s+\d{1,2}:\d{2}\s*(?:AM|PM)?(?:\s*[·•]\s*[\d.]+s)?)?$/i.test(withoutModelHeader)) return true;
+      if (/^(?:thinking|thought)(?:\.{3}|…)?(?:\s+\d{1,2}:\d{2}\s*(?:AM|PM)?(?:\s*[·•]\s*[\d.]+s)?)?$/i.test(withoutModelHeader)) return 'scope-thinking-only';
     }
-    return false;
+    return null;
+  }
+
+  function isGenerating(doc = document, scope = null) {
+    return Boolean(whyGenerating(doc, scope));
   }
 
   function assertReplyFinished(scope, doc = scope.ownerDocument) {
-    if (isGenerating(doc, scope)) {
-      throw Error('The AI reply is still generating. Wait until it finishes, then apply again.');
+    const reason = whyGenerating(doc, scope);
+    if (reason) {
+      throw Error(`The AI reply is still generating (${reason}). Wait until it finishes, then apply again.`);
     }
   }
 
@@ -389,8 +397,8 @@
     const out = [];
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      if (/^\s*PROJECT TREE:\s*$/i.test(line)) {
-        while (i + 1 < lines.length && lines[i + 1].trim() && !/^\s*PROJECT FILES:\s*$/i.test(lines[i + 1])) i++;
+      if (/^\s*(?:PROJECT TREE|DIRECTORY LISTINGS):\s*$/i.test(line)) {
+        while (i + 1 < lines.length && lines[i + 1].trim() && !/^\s*(?:PROJECT FILES|PROJECT TREE|DIRECTORY LISTINGS):\s*$/i.test(lines[i + 1])) i++;
         continue;
       }
       if (/^\s*PROJECT FILES:\s*$/i.test(line)) {
