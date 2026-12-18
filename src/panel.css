@@ -106,10 +106,17 @@ pre > span { display: block; padding: 0 10px; min-width: max-content; }
 .auto-toggle-label { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; cursor: pointer; margin-right: auto; }
 .auto-toggle-label input { margin: 0; accent-color: var(--ink); width: 15px; height: 15px; flex: none; }
 .auto-threshold-label { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; }
-#auto-threshold { width: 58px; padding: 3px 6px; font: 12px var(--mono); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; text-align: right; }
+#auto-threshold, #auto-recover-delay { width: 58px; padding: 3px 6px; font: 12px var(--mono); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; text-align: right; }
 .auto-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .auto-actions .small { flex: 0 0 auto; }
 .auto-meta { font: 11.5px/1.35 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.auto-sessions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.auto-pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px; border-radius: 99px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font: 11px/1.2 var(--mono); cursor: pointer; max-width: 100%; }
+.auto-pill[data-state="active"] { border-color: var(--ink); }
+.auto-pill[data-state="paused"], .auto-pill[data-state="retrying"] { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
+.auto-pill[data-state="edits"], .auto-pill[data-state="handoff"], .auto-pill[data-state="done"] { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
+.auto-pill-stop { padding: 0 4px; font-size: 11px; line-height: 1.2; border: 0; background: transparent; color: inherit; cursor: pointer; opacity: 0.75; }
+.auto-pill-stop:hover { opacity: 1; }
 #handoff-pane { margin-top: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); }
 #handoff-pane h2 { margin: 0 0 6px; font-size: 13px; }
 #handoff-prompt { height: 140px; margin-bottom: 0; }

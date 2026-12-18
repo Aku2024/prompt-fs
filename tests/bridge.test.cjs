@@ -226,10 +226,14 @@ function harness({ store = memoryStore() } = {}) {
   const blobs = [], clipboards = [], pickers = [];
   const window = { innerHeight: 900, addEventListener() {}, removeEventListener() {}, getSelection: () => ({ toString: () => '' }), showDirectoryPicker: async () => { if (!pickers.length) throw Error('No test picker result'); return pickers.shift(); } };
   let agentListener = null;
+  const tabListeners = { activated: [], updated: [], removed: [] };
   const chrome = {
     runtime: { id: 'test', onMessage: { addListener(fn) { agentListener = fn; } } },
     tabs: { query: async () => [{ id: 1, url: 'https://chatgpt.com/' }], get: async () => ({ id: 1, url: 'https://chatgpt.com/' }),
-      sendMessage: (tabId, msg) => new Promise((resolve, reject) => { if (!agentListener) return reject(Error('No receiver')); agentListener(msg, { id: 'test' }, resolve); }) },
+      sendMessage: (tabId, msg) => new Promise((resolve, reject) => { if (!agentListener) return reject(Error('No receiver')); agentListener(msg, { id: 'test' }, resolve); }),
+      onActivated: { addListener: fn => tabListeners.activated.push(fn) },
+      onUpdated: { addListener: fn => tabListeners.updated.push(fn) },
+      onRemoved: { addListener: fn => tabListeners.removed.push(fn) } },
     scripting: { executeScript: async () => [] }, permissions: { contains: async () => true, request: async () => true }
   };
   const context = {
@@ -252,7 +256,7 @@ function harness({ store = memoryStore() } = {}) {
   const link = async dir => { pickers.push(dir); await click('link'); };
   const preview = async files => { get('source').value = JSON.stringify({ version: 1, files }); get('source').oninput?.(); await click('preview'); for (const box of get('changes').querySelectorAll('input')) if (!box.disabled) box.checked = true; };
   const settle = () => new Promise(resolve => setImmediate(resolve));
-  return { doc, root, context, store, blobs, clipboards, pickers, get, click, status, link, preview, settle, parse: context.__test.parse, lineDiff: context.__test.lineDiff };
+  return { doc, root, context, store, blobs, clipboards, pickers, get, click, status, link, preview, settle, tabListeners, parse: context.__test.parse, lineDiff: context.__test.lineDiff };
 }
 
 const tests = [];
@@ -1691,6 +1695,185 @@ test('auto-serve settles requests after generation so a mid-stream truncated REA
   assert.equal(fills.length, 1);
   assert.match(fills[0].prompt, /FILE: deadlock-curiosity-advisor\/src\/main\.py/);
   assert.doesNotMatch(fills[0].prompt, /deadlock-cu \(not in folder\)/);
+});
+
+test('5-layer error detector catches (!) icon and Material 3 red text after code execution while ignoring thoughts/code', async () => {
+  const a1 = agentHarness({
+    url: 'https://aistudio.google.com/prompts/test',
+    build(body, el) {
+      const errIcon = el('mat-icon', { class: 'material-symbols-outlined' }, 'error_outline');
+      const errWrap = el('div', {}, errIcon, el('span', {}, "Model isn't available right now. Please wait a minute and try again."));
+      body.append(
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container user' }, 'Run benchmark')),
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container model' },
+          el('ms-thought-chunk', {}, el('span', { style: 'color: rgb(255, 180, 171)' }, 'Internal thought red text')),
+          el('pre', {}, el('code', {}, 'print("red error inside code")\nraise RuntimeError("boom")')),
+          errWrap))
+      );
+    }
+  });
+  const s1 = await a1.send({ type: 'status', inventoryPaths: [] });
+  assert.equal(s1.replyErrorType, 'retryable');
+  assert.match(s1.replyError, /Model isn't available/i);
+
+  // Red text inside <pre><code> or <ms-thought-chunk> ONLY must NOT trigger an error!
+  const a2 = agentHarness({
+    url: 'https://aistudio.google.com/prompts/test',
+    build(body, el) {
+      const codeErr = el('span', { style: 'color: rgb(255, 180, 171)' }, 'Traceback error in code');
+      body.append(
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container user' }, 'Explain error')),
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container model' },
+          el('ms-thought-chunk', {}, el('mat-icon', {}, 'error_outline')),
+          el('pre', {}, el('code', {}, codeErr)),
+          el('p', {}, 'Everything completed normally.')))
+      );
+    }
+  });
+  const s2 = await a2.send({ type: 'status', inventoryPaths: [] });
+  assert.equal(s2.replyError, '');
+
+  // Material 3 red text outside thoughts/code + fatal context limit classification
+  const a3 = agentHarness({
+    url: 'https://aistudio.google.com/prompts/test',
+    build(body, el) {
+      body.append(
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container user' }, 'Continue')),
+        el('ms-chat-turn', {}, el('div', { class: 'chat-turn-container model' },
+          el('span', { style: 'color: rgb(255, 180, 171)' }, 'Context length exceeds the maximum token limit.')))
+      );
+    }
+  });
+  const s3 = await a3.send({ type: 'status', inventoryPaths: [] });
+  assert.equal(s3.replyErrorType, 'fatal');
+  assert.match(s3.replyError, /Context length/i);
+});
+
+test('Auto-recover errors waits retry delay, sends "continue where you left off", and works standalone without a folder', async () => {
+  const h = harness(); // No folder linked!
+  let now = 1000000;
+  h.context.Date = class extends Date { static now() { return now; } };
+
+  let step = 0;
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') {
+      if (step === 0) return { generating: false, hasReply: true, replyId: 1, replyFingerprint: 'e1', requests: [], dirRequests: [], files: [], replyText: '', replyError: "Model isn't available right now.", replyErrorType: 'retryable', originalTask: '', tokenUsage: { used: 20000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+      if (step === 1) return { generating: false, hasReply: true, replyId: 2, replyFingerprint: 'ok1', requests: [], dirRequests: [], files: [], replyText: 'All finished cleanly.', replyError: '', replyErrorType: '', originalTask: '', tokenUsage: { used: 22000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+      return { generating: false, hasReply: true, replyId: 3, replyFingerprint: 'f1', requests: [], dirRequests: [], files: [], replyText: '', replyError: 'Context length exceeds the maximum token limit.', replyErrorType: 'fatal', originalTask: '', tokenUsage: { used: 990000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+    }
+    if (msg.type === 'fill') { fills.push(msg); step++; return { ok: true, sent: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  h.get('auto-recover-delay').value = '5';
+  h.get('auto-recover').checked = true;
+  await h.get('auto-recover').onchange();
+  await tick(h);
+  // Countdown started (5s remaining) — must NOT have sent yet
+  assert.equal(fills.length, 0);
+  assert.match(h.status(), /Error detected.*sending "continue where you left off" in 5s/i);
+
+  // Advance clock 5.1s -> sends "continue where you left off"
+  now += 5100;
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(fills.length, 1);
+  assert.equal(fills[0].prompt, 'continue where you left off');
+  assert.equal(fills[0].autoSend, true);
+  assert.equal(fills[0].appendTaskMarker, false);
+
+  // Next polls settle cleanly with no error -> done!
+  await h.context.promptFs.autoStep(); await tick(h);
+  await h.context.promptFs.autoStep(); await tick(h);
+  await h.context.promptFs.autoStep(); await tick(h);
+  assert.equal(h.get('auto-recover').checked, false);
+  assert.match(h.status(), /finished cleanly with no errors/i);
+
+  // Fatal error pauses immediately without retrying
+  step = 2;
+  h.get('auto-recover').checked = true;
+  await h.get('auto-recover').onchange();
+  await tick(h);
+  assert.equal(fills.length, 1);
+  assert.equal(h.get('auto-recover').checked, false);
+  assert.match(h.status(), /fatal chat error/i);
+});
+
+test('concurrent per-tab background sessions isolate state, show attention pills without clobbering viewed tab, and scope stops', async () => {
+  const dir = new Directory('project', {
+    'a.js': 'export const a = 1;\n',
+    'config.js': 'const api_key = "sk-live-secret1234567890";\n'
+  });
+  const h = harness();
+  const tabListeners = h.tabListeners;
+  let activeTab = { id: 10, url: 'https://aistudio.google.com/prompts/t10' };
+  const tabsById = {
+    10: { id: 10, url: 'https://aistudio.google.com/prompts/t10' },
+    20: { id: 20, url: 'https://chatgpt.com/c/t20' }
+  };
+  h.context.chrome.tabs.query = async () => [activeTab];
+  h.context.chrome.tabs.get = async id => {
+    if (!tabsById[id]) throw Error('No tab: ' + id);
+    return tabsById[id];
+  };
+  const fills = { 10: [], 20: [] };
+  let step10 = 0, step20 = 0;
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (tabId === 10) {
+      if (msg.type === 'status') {
+        if (step10 === 0) return { generating: false, hasReply: true, replyId: 1, replyFingerprint: 't10_1', requests: ['a.js'], dirRequests: [], files: [], replyText: 'READ_FILE: a.js', originalTask: 'T10', tokenUsage: { used: 10000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+        return { generating: false, hasReply: true, replyId: 2, replyFingerprint: 't10_2', requests: ['config.js'], dirRequests: [], files: [], replyText: 'READ_FILE: config.js', originalTask: 'T10', tokenUsage: { used: 12000, limit: 1000000, source: 'page' }, draftNonEmpty: false };
+      }
+      if (msg.type === 'fill') { fills[10].push(msg); step10++; return { ok: true, sent: true }; }
+    }
+    if (tabId === 20) {
+      if (msg.type === 'status') {
+        if (step20 === 0) return { generating: false, hasReply: true, replyId: 1, replyFingerprint: 't20_1', requests: ['a.js'], dirRequests: [], files: [], replyText: 'READ_FILE: a.js', originalTask: 'T20', tokenUsage: { used: 20000, limit: 128000, source: 'page' }, draftNonEmpty: false };
+        return { generating: true, hasReply: false, replyId: null, replyFingerprint: '', requests: [], dirRequests: [], files: [], replyText: '', originalTask: 'T20', tokenUsage: { used: 22000, limit: 128000, source: 'page' }, draftNonEmpty: false };
+      }
+      if (msg.type === 'fill') { fills[20].push(msg); step20++; return { ok: true, sent: true }; }
+    }
+    throw Error('Unexpected message: ' + tabId + ':' + msg.type);
+  };
+
+  await h.link(dir);
+  // Start Auto-serve on Tab 10 -> sends a.js
+  await startAuto(h);
+  assert.equal(fills[10].length, 1);
+
+  // Switch to Tab 20 -> start Auto-serve on Tab 20 (same a.js request must NOT false-trigger duplicate loop!)
+  activeTab = tabsById[20];
+  for (const fn of tabListeners.activated) fn({ tabId: 20, windowId: null });
+  await tick(h);
+  await startAuto(h);
+  assert.equal(fills[20].length, 1);
+  assert.equal(h.get('auto-sessions').hidden, false);
+
+  // Poll all active sessions: background Tab 10 hits config.js and pauses WITHOUT clobbering viewed Tab 20!
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, true); // Tab 20 still running!
+  assert.equal(h.get('requests-pane').hidden, true); // Tab 20's UI NOT clobbered by Tab 10's secret pause!
+
+  // Switch back to Tab 10 -> restores Tab 10's requests-pane and paused status
+  activeTab = tabsById[10];
+  for (const fn of tabListeners.activated) fn({ tabId: 10, windowId: null });
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, false);
+  assert.equal(h.get('requests-pane').hidden, false);
+  assert.match(h.status(), /contain a secret|possible secret/i);
+
+  // Closing Tab 10 removes its pill while Tab 20 stays active
+  delete tabsById[10];
+  for (const fn of tabListeners.removed) fn(10);
+  await tick(h);
+  activeTab = tabsById[20];
+  for (const fn of tabListeners.activated) fn({ tabId: 20, windowId: null });
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, true);
 });
 
 (async () => {

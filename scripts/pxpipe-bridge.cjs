@@ -16,7 +16,7 @@ const WINDOWS_RESERVED = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
 
 let activeExports = 0;
 
-function corsHeaders(req) {
+function corsHeaders(req, isReadOnlyHealth = false) {
   const origin = req?.headers?.origin || '';
   const allowed = /^chrome-extension:\/\/[a-z]{32}$/i.test(origin) ||
     /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(origin);
@@ -27,12 +27,13 @@ function corsHeaders(req) {
     'Vary': 'Origin'
   };
   if (allowed) headers['Access-Control-Allow-Origin'] = origin;
+  else if (isReadOnlyHealth) headers['Access-Control-Allow-Origin'] = '*';
   return headers;
 }
 
-function sendJson(req, res, status, data) {
+function sendJson(req, res, status, data, isReadOnlyHealth = false) {
   if (res.writableEnded) return;
-  res.writeHead(status, corsHeaders(req));
+  res.writeHead(status, corsHeaders(req, isReadOnlyHealth));
   res.end(JSON.stringify(data));
 }
 
@@ -187,9 +188,9 @@ const server = http.createServer(async (req, res) => {
     try {
       const { stdout } = await runPxpipe(['--version'], { timeoutMs: 10_000 });
       const version = stdout.split(/\r?\n/)[0] || 'ok';
-      return sendJson(req, res, 200, { ok: true, pxpipe: true, version, model: DEFAULT_MODEL, port: PORT });
+      return sendJson(req, res, 200, { ok: true, pxpipe: true, version, model: DEFAULT_MODEL, port: PORT }, true);
     } catch (e) {
-      return sendJson(req, res, 503, { ok: false, pxpipe: false, error: e.message || 'pxpipe not found on PATH' });
+      return sendJson(req, res, 503, { ok: false, pxpipe: false, error: e.message || 'pxpipe not found on PATH' }, true);
     }
   }
   if (req.method === 'POST' && urlPath === '/export') {

@@ -8,7 +8,7 @@
   const {
     LIMIT, bytes, headerPath, validateFiles, parse, deletePath,
     detectLatestReply, filesFromReply, fileRequests, dirRequests,
-    readTokenUsage, extractOriginalTask, extractLatestReplyText, extractRequestText, detectReplyError,
+    readTokenUsage, extractOriginalTask, extractLatestReplyText, extractRequestText, detectReplyError, detectReplyErrorInfo,
     estimateChatTokens, isGenerating
   } = globalThis.promptFs;
 
@@ -17,12 +17,38 @@
   const EDITABLE = 'textarea, [contenteditable="true"], [contenteditable="plaintext-only"]';
   let chatTarget = null, hint = null, choosing = null;
 
+  function isBackgroundVisible(el) {
+    if (!el || el.hidden || el.getAttribute?.('aria-hidden') === 'true') return false;
+    if (typeof getComputedStyle === 'function') {
+      const style = getComputedStyle(el);
+      if (style && (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0')) return false;
+    }
+    const hasRect = (!el.getClientRects || el.getClientRects().length > 0);
+    if (hasRect) {
+      if (!el.getBoundingClientRect) return true;
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) return true;
+    }
+    if (document?.hidden === true) {
+      let cur = el.parentElement || el.getRootNode?.()?.host || null;
+      while (cur && cur.nodeType === 1) {
+        if (cur.hidden || cur.getAttribute?.('aria-hidden') === 'true') return false;
+        if (typeof getComputedStyle === 'function') {
+          const st = getComputedStyle(cur);
+          if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+        }
+        cur = cur.parentElement || cur.getRootNode?.()?.host || null;
+      }
+      return true;
+    }
+    return false;
+  }
+
   function usableChatBox(node) {
     if (!node || !node.isConnected || node.ownerDocument !== document || hint?.contains(node)) return false;
     if (!node.matches(EDITABLE)) return false;
     if (node.disabled || node.readOnly || node.closest('[inert], [aria-hidden="true"], [aria-disabled="true"], [aria-readonly="true"]')) return false;
-    const style = getComputedStyle(node), rect = node.getBoundingClientRect();
-    return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0' && rect.width > 0 && rect.height > 0;
+    return isBackgroundVisible(node);
   }
   function availableChatBoxes() {
     const candidates = new Set();
@@ -85,11 +111,7 @@
   function isSendButtonReady(btn) {
     if (!isSendButtonCandidate(btn) || btn.disabled || btn.hidden) return false;
     if (btn.getAttribute?.('aria-disabled') === 'true' || btn.closest?.('[aria-disabled="true"]')) return false;
-    if (typeof getComputedStyle === 'function') {
-      const style = getComputedStyle(btn);
-      if (style && (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0')) return false;
-    }
-    return !btn.getClientRects || btn.getClientRects().length > 0;
+    return isBackgroundVisible(btn);
   }
 
   function findSendButton(target) {
@@ -125,36 +147,94 @@
     return null;
   }
 
-  async function submitChatBox(target) {
-    const deadline = Date.now() + 2000;
+  async function waitForSendButton(target, timeoutMs = 2000) {
     let btn = findSendButton(target);
+    if (btn) return btn;
+    if (typeof MutationObserver === 'function') {
+      return await new Promise(resolve => {
+        const root = findComposerRoots(target)[0] || document.body || document.documentElement;
+        let done = false;
+        const finish = hit => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          try { observer.disconnect(); } catch {}
+          resolve(hit);
+        };
+        const check = () => {
+          const hit = findSendButton(target);
+          if (hit) finish(hit);
+        };
+        const observer = new MutationObserver(check);
+        try { observer.observe(root, { subtree: true, childList: true, attributes: true }); } catch {}
+        const timer = setTimeout(() => finish(findSendButton(target)), timeoutMs);
+      });
+    }
+    const deadline = Date.now() + timeoutMs;
     for (let i = 0; i < 40 && !btn && Date.now() < deadline; i++) {
       await new Promise(resolve => setTimeout(resolve, 50));
       btn = findSendButton(target);
     }
+    return btn;
+  }
+
+  async function submitChatBox(target) {
+    const prevTurns = document.querySelectorAll?.('ms-chat-turn')?.length || 0;
+    const btn = await waitForSendButton(target, 2000);
+    const sendCtrlEnter = () => {
+      const isAiStudio = /aistudio\.google\.com$/i.test(location?.hostname || '') ||
+        !!document.querySelector('ms-prompt-input-wrapper, ms-run-button, ms-chat-turn');
+      target.focus?.();
+      const eventOpts = {
+        key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
+        ctrlKey: isAiStudio, bubbles: true, composed: true, cancelable: true
+      };
+      let notCancelled = true, down = null;
+      if (typeof KeyboardEvent === 'function') {
+        down = new KeyboardEvent('keydown', eventOpts);
+        notCancelled = target.dispatchEvent(down);
+        target.dispatchEvent(new KeyboardEvent('keypress', eventOpts));
+        target.dispatchEvent(new KeyboardEvent('keyup', eventOpts));
+      }
+      return !notCancelled || down?.defaultPrevented;
+    };
     if (btn) {
       btn.click();
-      return { ok: true, sent: true };
+      if (typeof MutationObserver !== 'function') return { ok: true, sent: true };
+      const started = () => isGenerating(document) || !readBoxText(target).trim() ||
+        (document.querySelectorAll?.('ms-chat-turn')?.length || 0) > prevTurns;
+      if (started()) return { ok: true, sent: true };
+      let triedFallback = false;
+      const verified = await new Promise(resolve => {
+        const start = Date.now();
+        let done = false;
+        const finish = ok => {
+          if (done) return;
+          done = true;
+          clearInterval(iv);
+          try { observer.disconnect(); } catch {}
+          resolve(ok);
+        };
+        const check = () => {
+          if (started()) return finish(true);
+          const elapsed = Date.now() - start;
+          if (!triedFallback && elapsed >= 600) {
+            triedFallback = true;
+            sendCtrlEnter();
+            if (started()) return finish(true);
+          }
+          if (elapsed >= 1200) finish(false);
+        };
+        const observer = new MutationObserver(check);
+        try { observer.observe(document.body || document.documentElement, { subtree: true, childList: true, attributes: true }); } catch {}
+        const iv = setInterval(check, 120);
+      });
+      return verified
+        ? { ok: true, sent: true }
+        : { ok: false, sendFailed: true, error: 'Submit did not start generation — check Run button.' };
     }
-    const isAiStudio = /aistudio\.google\.com$/i.test(location?.hostname || '') ||
-      !!document.querySelector('ms-prompt-input-wrapper, ms-run-button, ms-chat-turn');
     const beforeDraft = readBoxText(target);
-    target.focus?.();
-    const eventOpts = {
-      key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
-      ctrlKey: isAiStudio, bubbles: true, composed: true, cancelable: true
-    };
-    let notCancelled = true;
-    let down = null;
-    if (typeof KeyboardEvent === 'function') {
-      down = new KeyboardEvent('keydown', eventOpts);
-      notCancelled = target.dispatchEvent(down);
-      target.dispatchEvent(new KeyboardEvent('keypress', eventOpts));
-      target.dispatchEvent(new KeyboardEvent('keyup', eventOpts));
-    }
-    if (!notCancelled || down?.defaultPrevented) {
-      return { ok: true, sent: true };
-    }
+    if (sendCtrlEnter()) return { ok: true, sent: true };
     await new Promise(resolve => setTimeout(resolve, 30));
     const afterDraft = readBoxText(target);
     if (!afterDraft.trim() || afterDraft !== beforeDraft || isGenerating(document)) {
@@ -256,12 +336,19 @@
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
       if (!setter) throw Error('This editor needs manual paste. Use Copy files to clipboard in More tools.');
       setter.call(target, draft + addition);
+      const wrap = target.closest?.('ms-autosize-textarea');
+      if (wrap) wrap.setAttribute('data-value', target.value);
       target.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: addition }));
+      target.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
       target.setSelectionRange?.(target.value.length, target.value.length);
     } else {
       const selection = window.getSelection(), range = document.createRange();
       range.selectNodeContents(target); range.collapse(false); selection.removeAllRanges(); selection.addRange(range);
-      if (!document.execCommand('insertText', false, addition)) throw Error('This rich editor refused auto-fill. Use Copy files to clipboard in More tools.');
+      if (!document.execCommand('insertText', false, addition)) {
+        throw Error(document?.hidden
+          ? 'Background tab blocked rich-editor fill — focus this chat tab and retry.'
+          : 'This rich editor refused auto-fill. Use Copy files to clipboard in More tools.');
+      }
     }
     // Give framework-controlled editors a chance to accept or reject the input.
     await new Promise(resolve => setTimeout(resolve, 50));
@@ -382,7 +469,7 @@
     return 1_000_000;
   }
 
-  function status(inventoryPaths = []) {
+  function status(inventoryPaths = [], { sawGeneration = false } = {}) {
     const tokenUsage = readTokenUsage(document) || { used: estimateChatTokens(document), limit: siteDefaultTokenLimit(), source: 'estimated' };
     const originalTask = extractOriginalTask(document);
     const draftNonEmpty = getDraftNonEmpty();
@@ -402,14 +489,20 @@
       }
     }
     if (!hasReply || !scope) {
+      const globalErr = !generating ? detectReplyErrorInfo(null, document) : null;
+      const errMsg = globalErr?.msg || (!generating && sawGeneration ? 'Model reply missing after run stopped' : '');
+      const errType = globalErr?.type || (!generating && sawGeneration ? 'retryable' : '');
       return {
         generating,
         hasReply: false,
         replyId: null,
         replyFingerprint: '',
         requests: [],
+        dirRequests: [],
         files: [],
         replyText: '',
+        replyError: errMsg,
+        replyErrorType: errType,
         originalTask,
         tokenUsage,
         draftNonEmpty
@@ -420,7 +513,7 @@
     const reqText = extractRequestText(scope);
     const requests = fileRequests(reqText);
     const dirs = dirRequests ? dirRequests(reqText) : [];
-    const replyError = (requests.length || dirs.length) ? '' : detectReplyError(scope);
+    const errInfo = (requests.length || dirs.length) ? null : detectReplyErrorInfo(scope, document, { sawGeneration });
     let files = [];
     try { files = filesFromReply(scope, { parse, headerPath, validateFiles, inventoryPaths }); } catch {}
     const replyText = fullText.length <= 12000
@@ -436,7 +529,8 @@
       dirRequests: dirs,
       files,
       replyText,
-      replyError: files.length ? '' : replyError,
+      replyError: errInfo?.msg || '',
+      replyErrorType: errInfo?.type || '',
       originalTask,
       tokenUsage,
       draftNonEmpty
@@ -454,7 +548,7 @@
     attach: async msg => attachImages(await resolveChatTarget(), msg.images || []),
     choose: () => chooseChatBox(),
     latest: msg => latestReply(msg.inventoryPaths || []),
-    status: msg => status(msg.inventoryPaths || []),
+    status: msg => status(msg.inventoryPaths || [], { sawGeneration: !!msg.sawGeneration }),
     selectedFiles: () => ({ files: selectedFiles() }),
     selectedText: () => {
       const text = window.getSelection()?.toString();

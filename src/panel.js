@@ -6,15 +6,51 @@
   'use strict';
   const promptFs = globalThis.promptFs, sites = globalThis.promptFsSites;
   const { LIMIT, FILE_LIMIT, SCAN_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, dirPathCheck, parse, parseRequestSpec, sliceLines } = promptFs;
-  const BACKUP_LIMIT = 20_000_000, AUTO_POLL_MS = 1500, MAX_AUTO_ROUNDS = 100, PXPIPE_BRIDGE_URL = 'http://127.0.0.1:47822';
+  const BACKUP_LIMIT = 20_000_000, AUTO_POLL_MS = 1500, MAX_AUTO_ROUNDS = 100, MAX_ERROR_RETRIES = 10, RESUME_PROMPT = 'continue where you left off', PXPIPE_BRIDGE_URL = 'http://127.0.0.1:47822';
   const EAGER_FILE_LIMIT = 400, MAX_INDEX_FILES = 3000, MAX_SCAN_DIRS = 3000, MAX_SCAN_ENTRIES = 50000, MAX_DEPTH = 20, SELECT_ALL_HYDRATE_LIMIT = 300, DIR_LIST_LIMIT = 200;
   let dir = null, busy = false, review = [], inventory = [], inventoryByKey = new Map(), cachedInventoryPaths = [], baseline = new Map(), history = [];
   let workspaceMode = 'eager', scanTruncated = false, truncatedDirs = [];
   let stagedReply = null, needsReconnect = false, requests = [];
-  let autoState = 'idle', autoTabId = null, autoTabHost = '', autoPhase = '', autoSentCount = 0, autoJustStarted = false;
-  let autoRunId = 0, autoTimer = null, autoInFlight = false;
-  let autoRounds = 0, handledReplies = new Set(), deferredRequests = [], sentFiles = new Map();
-  let seenRequestKeys = new Set(), lastTokenUsage = null, lastOriginalTask = '', lastReplyText = '';
+  let requestsTabId = null, handoffTabId = null, viewedTabId = null, myWindowId = null;
+  const sessions = new Map();
+  function createSession(tabId, tabHost = '') {
+    return {
+      tabId,
+      tabHost,
+      serveFiles: false,
+      recoverErrors: false,
+      state: 'idle', // idle | polling | awaiting_wrap_up | retry_countdown | paused | done
+      phase: '',
+      justStarted: false,
+      runId: 0,
+      timer: null,
+      inFlight: false,
+      rounds: 0,
+      sentCount: 0,
+      errorRetries: 0,
+      retryAt: 0,
+      retryErrorMsg: '',
+      pendingErrorFp: '',
+      handledReplies: new Set(),
+      deferredRequests: [],
+      sentFiles: new Map(),
+      seenRequestKeys: new Set(),
+      lastTokenUsage: null,
+      lastOriginalTask: '',
+      lastReplyText: '',
+      pendingDoneFingerprint: null,
+      pendingDonePolls: 0,
+      pendingReqFingerprint: null,
+      autoSawGenerating: false,
+      stagedData: null,
+      requestsData: null,
+      handoffData: null,
+      statusMsg: null,
+      attention: null
+    };
+  }
+  const activeSession = () => (viewedTabId != null ? sessions.get(viewedTabId) || null : null);
+  const isViewing = tabId => tabId != null && tabId === viewedTabId;
   const h = (tag, attrs = {}, ...kids) => {
     const e = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) {
@@ -43,8 +79,14 @@
   autoToggleInput.checked = false;
   const thresholdInput = h('input', { id: 'auto-threshold', type: 'number', min: '100', max: '2000', step: '50', value: '850', 'aria-label': 'Wrap-up threshold in thousands of tokens' });
   thresholdInput.value = '850';
+  const autoRecoverInput = h('input', { id: 'auto-recover', type: 'checkbox' });
+  autoRecoverInput.checked = false;
+  const recoverDelayInput = h('input', { id: 'auto-recover-delay', type: 'number', min: '2', max: '300', step: '1', value: '20', 'aria-label': 'Error retry delay in seconds' });
+  recoverDelayInput.value = '20';
   const autoStopBtn = h('button', { id: 'auto-stop', className: 'small', hidden: '', text: 'Stop auto' });
   autoStopBtn.hidden = true;
+  const autoSessionsEl = h('div', { id: 'auto-sessions', className: 'auto-sessions', hidden: '' });
+  autoSessionsEl.hidden = true;
   const handoffPaneEl = h('div', { id: 'handoff-pane', hidden: '' },
     h('h2', { text: 'Fresh-chat continuation prompt' }),
     h('textarea', { id: 'handoff-prompt', 'aria-label': 'Fresh-chat continuation prompt' }),
@@ -73,10 +115,14 @@
         h('div', { className: 'auto-row' },
           h('label', { className: 'auto-toggle-label' }, autoToggleInput, 'Auto-serve READ_FILE loop'),
           h('label', { className: 'auto-threshold-label' }, 'Wrap at', thresholdInput, 'k tok')),
+        h('div', { className: 'auto-row' },
+          h('label', { className: 'auto-toggle-label', title: 'If AI Studio stops with a red (!) error, wait and auto-send "continue where you left off". Works with or without a linked folder.' }, autoRecoverInput, 'Auto-recover errors'),
+          h('label', { className: 'auto-threshold-label' }, 'Retry in', recoverDelayInput, 's')),
         h('div', { className: 'auto-actions' },
           autoStopBtn,
           h('button', { id: 'build-handoff', className: 'small', text: 'Fresh-chat prompt' })),
-        h('div', { id: 'auto-meta', className: 'auto-meta', text: 'Auto-serve off' })),
+        h('div', { id: 'auto-meta', className: 'auto-meta', text: 'Auto-serve off' }),
+        autoSessionsEl),
       h('div', { className: 'status-bar' },
         h('div', { id: 'status', role: 'status', 'aria-live': 'polite', text: 'Link your project folder to start.' }),
         quickUndoBtn),
@@ -171,7 +217,7 @@
     if (!directory) throw Error('Link a folder first.');
     if (await directory.requestPermission({ mode: 'readwrite' }) !== 'granted') throw Error('Folder permission was not granted.');
   }
-  function clearRequests() { requests = []; $('requests').replaceChildren(); $('requests-pane').hidden = true; }
+  function clearRequests() { requests = []; requestsTabId = null; $('requests').replaceChildren(); $('requests-pane').hidden = true; }
   function clearReview() { clearRequests(); review = []; stagedReply = null; $('changes').replaceChildren(); $('review-pane').hidden = true; if ($('link-hint')) refreshSteps(); }
   $('cancel').onclick = clearReview;
   function updateSaveLabel() { const count = review.filter(f => f.check.checked && !f.check.disabled).length; $('write').textContent = count ? `Save ${count} file${count === 1 ? '' : 's'}` : 'Nothing to save'; }
@@ -181,7 +227,7 @@
     $(id).onclick = async () => {
       if (busy) return;
       busy = true; $('source').disabled = true;
-      root.querySelectorAll('button').forEach(b => { if (b.id !== 'allow-sites' && b.id !== 'auto-stop') b.disabled = true; });
+      root.querySelectorAll('button').forEach(b => { if (b.id !== 'allow-sites' && b.id !== 'auto-stop' && !b.className?.includes?.('auto-pill-stop')) b.disabled = true; });
       try { await fn(); } catch (e) { e.name === 'AbortError' ? say('Cancelled.', 'info') : say(e.message, 'error'); }
       finally { busy = false; $('source').disabled = false; root.querySelectorAll('button').forEach(b => b.disabled = false); updateUndoLabel(); refreshSteps(); }
     };
@@ -194,8 +240,8 @@
     try { next = await window.showDirectoryPicker({ mode: 'readwrite' }); }
     catch (e) { if (e.name === 'SecurityError' || /system|blocked/i.test(e.message)) throw Error("Chrome doesn't allow that folder (system folders and some WSL paths are blocked). Pick a folder inside your projects or home folder."); throw e; }
     dir = next; needsReconnect = false; baseline.clear(); inventory = []; clearReview(); $('files').replaceChildren(); $('source').value = '';
-    sentFiles.clear(); deferredRequests = []; autoRounds = 0; seenRequestKeys = new Set(); lastTokenUsage = null; lastOriginalTask = ''; lastReplyText = ''; handledReplies.clear();
-    $('handoff-pane').hidden = true; $('handoff-prompt').value = ''; updateAutoMeta();
+    clearAllSessions();
+    handoffTabId = null; $('handoff-pane').hidden = true; $('handoff-prompt').value = ''; updateAutoMeta(); renderSessionStrip();
     $('folder').textContent = 'Linked: ' + dir.name;
     const prefs = await loadPrefs(dir.name);
     $('opt-gitignore').checked = prefs.gitignore ?? true; $('opt-tree').checked = prefs.tree ?? true; $('opt-pxpipe').checked = prefs.pxpipe ?? false;
@@ -209,28 +255,33 @@
     needsReconnect = false; await scanContext(); $('context-files').open = inventory.length > 0;
     say(`Reconnected to ${dir.name}.`, 'ok');
   }
-  action('link', () => { stopAutoIfActive(); return needsReconnect && dir ? reconnect() : pickFolder(); });
-  action('relink', () => { stopAutoIfActive(); return pickFolder(); });
+  action('link', () => { stopAllSessions('idle'); return needsReconnect && dir ? reconnect() : pickFolder(); });
+  action('relink', () => { stopAllSessions('idle'); return pickFolder(); });
   action('forget', async () => {
     if (history.length && !confirm('This removes the saved folder access and all undo history and backups from this browser. Download backups first if you may need them. Continue?')) return;
-    stopAuto('idle');
+    clearAllSessions();
     await promptFs.store.delete('session');
     dir = null; needsReconnect = false; baseline.clear(); history = []; inventory = []; clearReview();
-    sentFiles.clear(); deferredRequests = []; autoRounds = 0; seenRequestKeys = new Set(); lastTokenUsage = null; lastOriginalTask = ''; lastReplyText = ''; handledReplies.clear();
-    $('handoff-pane').hidden = true; $('handoff-prompt').value = '';
+    handoffTabId = null; $('handoff-pane').hidden = true; $('handoff-prompt').value = '';
     $('files').replaceChildren(); $('source').value = ''; $('folder-name').textContent = '';
-    updateAutoMeta(); updateContextLabel(); say('Folder and history forgotten. Link a folder to start again.', 'info');
+    updateAutoMeta(); renderSessionStrip(); updateContextLabel(); say('Folder and history forgotten. Link a folder to start again.', 'info');
   });
 
   // ---- Saved session -----------------------------------------------------------
   // Returns false if browser storage failed. Most callers can carry on; saving
   // files must not start without a stored backup.
-  async function saveSession() {
-    try {
-      await promptFs.store.set('session', { version: 1, dir, baseline: [...baseline],
-        history: history.map(({ directory, folder, created, files, state }) => ({ directory, folder, created, files, state })) });
-      return true;
-    } catch (e) { console.warn('prompt-fs could not save its session:', e); return false; }
+  let saveQueue = Promise.resolve();
+  function saveSession() {
+    const run = async () => {
+      try {
+        await promptFs.store.set('session', { version: 1, dir, baseline: [...baseline],
+          history: history.map(({ directory, folder, created, files, state }) => ({ directory, folder, created, files, state })) });
+        return true;
+      } catch (e) { console.warn('prompt-fs could not save its session:', e); return false; }
+    };
+    const next = saveQueue.then(run, run);
+    saveQueue = next.catch(() => false);
+    return next;
   }
   async function checkPxpipeHealth() {
     if (!$('opt-pxpipe').checked) {
@@ -257,8 +308,11 @@
   }
   async function loadSession() {
     try {
-      const savedThreshold = (await store?.get('prefs:auto-threshold'))?.['prefs:auto-threshold'];
+      const savedPrefs = await store?.get(['prefs:auto-threshold', 'prefs:auto-recover-delay']);
+      const savedThreshold = savedPrefs?.['prefs:auto-threshold'];
       if (Number.isFinite(Number(savedThreshold)) && Number(savedThreshold) > 0) $('auto-threshold').value = String(savedThreshold);
+      const savedDelay = savedPrefs?.['prefs:auto-recover-delay'];
+      if (Number.isFinite(Number(savedDelay)) && Number(savedDelay) >= 2) $('auto-recover-delay').value = String(savedDelay);
     } catch {}
     let saved = null;
     try { saved = await promptFs.store.get('session'); } catch {}
@@ -508,6 +562,10 @@
     const val = Number($('auto-threshold').value);
     if (store && Number.isFinite(val) && val > 0) store.set({ 'prefs:auto-threshold': val }).catch(() => {});
   };
+  $('auto-recover-delay').onchange = () => {
+    const val = Number($('auto-recover-delay').value);
+    if (store && Number.isFinite(val) && val >= 2) store.set({ 'prefs:auto-recover-delay': val }).catch(() => {});
+  };
   async function pxpipeExport(files) {
     let res;
     try {
@@ -604,6 +662,7 @@
     let text = 'Open your AI chat in this window.', allow = false;
     try {
       const tab = await chatTab();
+      if (tab?.id && (viewedTabId == null || pinnedTab)) viewedTabId = tab.id;
       if (tab?.url) text = sites.isSupported(tab.url) ? 'Chat: ' + new URL(tab.url).hostname : 'This tab is not a supported AI chat.';
       else if (tab) { text = 'Chat tab not connected yet. Click the prompt-fs icon on it, or allow access.'; allow = true; }
       if (allow && await chrome.permissions.contains({ origins: sites.origins() })) allow = false;
@@ -616,19 +675,57 @@
     say(granted ? 'prompt-fs can now reach supported AI chat tabs, including after reloads.' : 'Access not granted. You can still click the prompt-fs icon on your chat tab each time.', granted ? 'ok' : 'info');
     updateChatState();
   };
+  if (globalThis.chrome?.windows?.getCurrent) {
+    chrome.windows.getCurrent().then(w => { myWindowId = w?.id ?? null; }).catch(() => {});
+  }
   if (globalThis.chrome?.tabs?.onActivated) {
-    chrome.tabs.onActivated.addListener(updateChatState);
+    chrome.tabs.onActivated.addListener(info => {
+      if (pinnedTab) return;
+      if (myWindowId != null && info?.windowId != null && info.windowId !== myWindowId) return;
+      updateChatState();
+      if (info?.tabId != null) syncPanelToTab(info.tabId);
+    });
     chrome.tabs.onUpdated.addListener((id, change) => {
       if (change.url || change.status === 'complete') updateChatState();
-      if (id === autoTabId && change.url && !sites.isSupported(change.url) && (autoState === 'polling' || autoState === 'awaiting_wrap_up')) {
-        stopAuto('paused', 'Auto-serve stopped: pinned chat tab left supported AI chat.', 'warn');
+      const s = sessions.get(id);
+      if (s && (s.state === 'polling' || s.state === 'awaiting_wrap_up' || s.state === 'retry_countdown')) {
+        if (change.url && !sites.isSupported(change.url)) {
+          stopSession(id, 'paused', 'Auto-serve stopped: pinned chat tab left supported AI chat.', 'warn', { attention: 'paused' });
+        } else if (change.status === 'complete' && !change.url) {
+          scheduleAutoPoll(s, s.runId, 200);
+        }
       }
     });
   }
   if (globalThis.chrome?.tabs?.onRemoved) {
     chrome.tabs.onRemoved.addListener(id => {
-      if (id === autoTabId && (autoState === 'polling' || autoState === 'awaiting_wrap_up')) {
-        stopAuto('paused', 'Auto-serve stopped: pinned chat tab was closed.', 'warn');
+      const s = sessions.get(id);
+      if (s) {
+        s.runId++;
+        clearSessionTimer(s);
+        sessions.delete(id);
+      }
+      if (requestsTabId === id) clearRequests();
+      if (stagedReply?.tabId === id) clearReview();
+      if (handoffTabId === id) { handoffTabId = null; $('handoff-pane').hidden = true; }
+      if (isViewing(id)) {
+        $('auto-toggle').checked = false;
+        $('auto-recover').checked = false;
+        updateAutoMeta();
+        if (s && (s.state === 'polling' || s.state === 'awaiting_wrap_up' || s.state === 'retry_countdown')) {
+          say('Auto-serve stopped: pinned chat tab was closed.', 'warn');
+        }
+      }
+      renderSessionStrip();
+    });
+  }
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      for (const s of sessions.values()) {
+        if ((s.state === 'polling' || s.state === 'awaiting_wrap_up' || s.state === 'retry_countdown') && !s.inFlight) {
+          scheduleAutoPoll(s, s.runId, 50);
+        }
       }
     });
   }
@@ -687,7 +784,7 @@
   }
   action('fill', fillChat);
   action('send', async () => {
-    stopAutoIfActive();
+    try { const tab = await chatTab(); if (tab?.id) stopActiveIfRunning(tab.id); } catch {}
     if (!inventory.length) await scanContext();
     if (!inventory.some(f => f.check.checked)) { $('context-files').open = true; say('Tick the files you want to share, then press Send files to chat.'); return; }
     await fillChat();
@@ -749,12 +846,13 @@
   }
 
   action('latest', async () => {
-    stopAutoIfActive();
+    let tab = null;
+    try { tab = await chatTab(); if (tab?.id) stopActiveIfRunning(tab.id); } catch {}
     await permission(); clearReview();
     const { files, replyId, requests: asked = [], dirRequests: askedDirs = [] } = await agent('latest', { inventoryPaths: cachedInventoryPaths });
-    await stageReplyFiles(files, replyId);
+    await stageReplyFiles(files, replyId, tab?.id ?? null);
     const totalAsked = asked.length + askedDirs.length;
-    if (totalAsked) await showRequests(asked, null, askedDirs);
+    if (totalAsked) await showRequests(asked, null, askedDirs, tab?.id ?? null);
     const count = review.filter(f => f.check.checked).length, conflicts = review.filter(f => f.conflict).length, failed = review.filter(f => f.error).length;
     const askedLabel = askedDirs.length
       ? `${totalAsked} item${totalAsked === 1 ? '' : 's'}`
@@ -856,8 +954,9 @@
     return items;
   }
 
-  async function showRequests(asked, preclassified = null, askedDirs = []) {
+  async function showRequests(asked, preclassified = null, askedDirs = [], tabId = null) {
     clearRequests();
+    requestsTabId = tabId;
     const items = preclassified || await classifyRequests(asked, askedDirs);
     for (const row of items) {
       const labelText = row.kind === 'dir' ? `LIST_DIR: ${row.path}` : row.path;
@@ -878,9 +977,17 @@
     const noun = hasDir ? 'item' : 'file';
     $('send-requests').textContent = checked.length ? `Send ${checked.length} requested ${noun}${checked.length === 1 ? '' : 's'}` : 'Nothing to send';
   }
-  $('skip-requests').onclick = () => { if (busy) return; stopAutoIfActive(); clearRequests(); refreshSteps(); say('Requested files skipped.', 'info'); };
+  $('skip-requests').onclick = () => {
+    if (busy) return;
+    const targetId = requestsTabId ?? viewedTabId;
+    const s = targetId != null ? sessions.get(targetId) : null;
+    if (s) s.requestsData = null;
+    if (targetId != null) stopActiveIfRunning(targetId);
+    clearRequests(); refreshSteps(); say('Requested files skipped.', 'info');
+  };
   async function sendCheckedRequests({ autoResume = false } = {}) {
     await permission();
+    const targetTabId = requestsTabId;
     const chosenFiles = [], chosenDirs = [];
     for (const r of requests) {
       if (!r.check.checked || r.check.disabled) continue;
@@ -903,12 +1010,15 @@
     if (!totalCount) throw Error('Tick at least one requested item, or press Skip.');
     const prompt = buildContext({ folder: dir.name, files: chosenFiles, dirs: chosenDirs, followUp: true });
     if (bytes(prompt) > LIMIT) throw Error('The requested items exceed 2 MB. Untick some of them.');
-    const result = await agent('fill', { prompt, autoSend: autoResume });
+    const result = targetTabId != null
+      ? await agentOnTab(targetTabId, 'fill', { prompt, autoSend: autoResume })
+      : await agent('fill', { prompt, autoSend: autoResume });
     if (result.already) { say('These items are already in the chat draft. Nothing added.', 'info'); return; }
     if (autoResume && result.sendFailed) throw Error(result.error || 'Could not submit requested items.');
+    const s = targetTabId != null ? sessions.get(targetTabId) : null;
     for (const f of chosenFiles) {
       baseline.set(pathKey(f.filePath), f.fullContent);
-      sentFiles.set(pathKey(f.filePath), f.filePath);
+      s?.sentFiles.set(pathKey(f.filePath), f.filePath);
       const listed = inventoryByKey.get(pathKey(f.filePath));
       if (listed) {
         if (listed.tokens == null && f.fullContent != null) {
@@ -918,10 +1028,10 @@
         if (listed.check) listed.check.checked = true;
       }
     }
+    if (s) s.requestsData = null;
     clearRequests(); updateContextLabel(); await saveSession();
-    if (autoResume) {
-      $('auto-toggle').checked = true;
-      await $('auto-toggle').onchange();
+    if (autoResume && targetTabId != null) {
+      await startSessionOnTab(targetTabId, { serveFiles: true, recoverErrors: s?.recoverErrors || $('auto-recover').checked, preserveCounters: true });
     } else {
       const noun = chosenDirs.length ? 'item' : 'file';
       say(`Added ${totalCount} requested ${noun}${totalCount === 1 ? '' : 's'} to your chat draft. Send the message, then use Apply latest reply again.`, 'ok');
@@ -1004,14 +1114,23 @@
   }
   action('apply', applyFiles);
   action('write', async () => {
+    const ownerTabId = stagedReply?.tabId ?? null;
     if (stagedReply) {
-      const payload = { inventoryPaths: inventory.map(f => f.path) };
+      const payload = { inventoryPaths: cachedInventoryPaths };
       const { files, replyId } = stagedReply.tabId
         ? await agentOnTab(stagedReply.tabId, 'latest', payload)
         : await agent('latest', payload);
       if (replyId !== stagedReply.replyId || JSON.stringify(files) !== stagedReply.fingerprint) { clearReview(); throw Error('The AI reply changed after preview. Click Apply latest reply again.'); }
     }
     await applyFiles();
+    if (ownerTabId != null) {
+      const s = sessions.get(ownerTabId);
+      if (s) {
+        s.stagedData = null;
+        if (s.attention === 'edits') s.attention = null;
+        renderSessionStrip();
+      }
+    }
   });
   action('undo', async () => {
     const batch = latestBatch(); if (!batch) throw Error('Nothing to undo. Earlier recovery snapshots remain downloadable.');
@@ -1037,80 +1156,166 @@
   });
   quickUndoBtn.onclick = () => $('undo').click();
   const SETTLE_POLLS = 2; // require 2 extra consecutive unchanged polls (~3s) before concluding a reply is finished
-  let pendingDoneFingerprint = null, pendingDonePolls = 0;
-  let pendingReqFingerprint = null, autoSawGenerating = false;
-  function resetPendingDone() {
-    pendingDoneFingerprint = null;
-    pendingDonePolls = 0;
+  const isActiveState = st => st === 'polling' || st === 'awaiting_wrap_up' || st === 'retry_countdown';
+  function resetPendingDone(s) {
+    if (!s) return;
+    s.pendingDoneFingerprint = null;
+    s.pendingDonePolls = 0;
   }
-  function resetPendingReq() {
-    pendingReqFingerprint = null;
+  function resetPendingReq(s) {
+    if (s) s.pendingReqFingerprint = null;
   }
-  function clearAutoTimer() {
-    if (autoTimer != null) {
-      clearTimeout(autoTimer);
-      autoTimer = null;
+  function clearSessionTimer(s) {
+    if (s?.timer != null) {
+      clearTimeout(s.timer);
+      s.timer = null;
     }
+  }
+  function notifyView(tabId, text, tone = 'info', attention = null) {
+    const s = sessions.get(tabId);
+    if (s) s.statusMsg = text ? { text, tone, showUndo: false } : null;
+    if (isViewing(tabId) || viewedTabId == null) {
+      if (s) s.attention = null;
+      if (text) say(text, tone);
+    } else if (s && attention) {
+      s.attention = attention;
+    }
+    renderSessionStrip();
   }
   function updateAutoMeta() {
+    const s = activeSession();
     const parts = [];
-    if (autoState === 'idle') parts.push('Auto-serve off');
-    else if (autoState === 'polling') parts.push(`Auto-serving (round ${autoRounds}/${MAX_AUTO_ROUNDS})`);
-    else if (autoState === 'awaiting_wrap_up') parts.push(`Waiting for wrap-up reply (round ${autoRounds})`);
-    else if (autoState === 'paused') parts.push(`Paused (round ${autoRounds})`);
-    else if (autoState === 'done') parts.push(`Done (round ${autoRounds})`);
-    if ((autoState === 'polling' || autoState === 'awaiting_wrap_up') && autoTabHost) parts.push(autoTabHost);
-    if ((autoState === 'polling' || autoState === 'awaiting_wrap_up') && autoPhase) parts.push(autoPhase);
-    if (autoSentCount > 0) parts.push(`${autoSentCount} sent`);
-    if (lastTokenUsage) {
-      const limit = lastTokenUsage.limit || DEFAULT_TOKEN_LIMIT;
-      const src = lastTokenUsage.source === 'page' ? 'live' : 'est.';
-      parts.push(`${formatTokens(lastTokenUsage.used)} / ${formatTokens(limit)} tok (${src})`);
+    const st = s?.state || 'idle';
+    if (st === 'idle') parts.push('Auto-serve off');
+    else if (st === 'polling') parts.push(s.serveFiles ? `Auto-serving (round ${s.rounds}/${MAX_AUTO_ROUNDS})` : 'Auto-recovering errors');
+    else if (st === 'awaiting_wrap_up') parts.push(`Waiting for wrap-up reply (round ${s.rounds})`);
+    else if (st === 'retry_countdown') parts.push(`Retrying after error (${s.errorRetries + 1}/${MAX_ERROR_RETRIES})`);
+    else if (st === 'paused') parts.push(`Paused (round ${s.rounds})`);
+    else if (st === 'done') parts.push(`Done (round ${s.rounds})`);
+    if (isActiveState(st) && s.tabHost) parts.push(s.tabHost);
+    if (isActiveState(st) && s.phase) parts.push(s.phase);
+    if (s?.sentCount > 0) parts.push(`${s.sentCount} sent`);
+    if (s?.lastTokenUsage) {
+      const limit = s.lastTokenUsage.limit || DEFAULT_TOKEN_LIMIT;
+      const src = s.lastTokenUsage.source === 'page' ? 'live' : 'est.';
+      parts.push(`${formatTokens(s.lastTokenUsage.used)} / ${formatTokens(limit)} tok (${src})`);
     }
     $('auto-meta').textContent = parts.join(' · ');
-    $('auto-stop').hidden = !(autoState === 'polling' || autoState === 'awaiting_wrap_up');
+    $('auto-stop').hidden = !isActiveState(st);
   }
-  function stopAuto(nextState = 'idle', message = null, tone = 'info') {
-    autoRunId++;
-    clearAutoTimer();
-    resetPendingDone();
-    resetPendingReq();
-    autoSawGenerating = false;
-    autoState = nextState;
-    autoTabId = null;
-    autoPhase = '';
-    autoJustStarted = false;
+  function renderSessionStrip() {
+    const list = [...sessions.values()].filter(s => s.state !== 'idle');
+    if (!list.length || (list.length === 1 && list[0].tabId === viewedTabId)) {
+      autoSessionsEl.replaceChildren();
+      autoSessionsEl.hidden = true;
+      return;
+    }
+    autoSessionsEl.replaceChildren();
+    for (const s of list) {
+      const labelHost = (s.tabHost || `tab ${s.tabId}`).replace(/^www\./, '').split('.')[0];
+      let detail = '';
+      if (s.attention === 'edits') detail = `${s.stagedData?.files?.length || 0} edits`;
+      else if (s.attention === 'handoff') detail = 'handoff';
+      else if (s.state === 'retry_countdown') detail = s.phase || 'retrying';
+      else if (s.state === 'paused') detail = 'paused';
+      else if (s.state === 'done') detail = 'done';
+      else detail = s.serveFiles ? `r${s.rounds}` : 'err-watch';
+      const pillState = s.attention || (isActiveState(s.state) ? 'active' : s.state);
+      const stopBtn = h('button', { className: 'auto-pill-stop', text: '×', title: 'Stop / dismiss session', 'aria-label': 'Stop session' });
+      stopBtn.onclick = ev => {
+        ev.stopPropagation();
+        if (isActiveState(s.state)) stopSession(s.tabId, 'paused', 'Auto-serve stopped.', 'info');
+        else {
+          s.runId++;
+          clearSessionTimer(s);
+          sessions.delete(s.tabId);
+          renderSessionStrip();
+        }
+      };
+      const pill = h('div', { className: 'auto-pill', 'data-state': pillState, title: `${s.tabHost || 'Tab ' + s.tabId}${s.statusMsg?.text ? ' — ' + s.statusMsg.text : ''}` },
+        h('span', { text: `${labelHost} · ${detail}` }), stopBtn);
+      pill.onclick = () => {
+        chrome.tabs?.update?.(s.tabId, { active: true })?.catch?.(() => {});
+        syncPanelToTab(s.tabId);
+      };
+      autoSessionsEl.append(pill);
+    }
+    autoSessionsEl.hidden = false;
+  }
+  function stopSession(tabId, nextState = 'idle', message = null, tone = 'info', { attention = null } = {}) {
+    const s = sessions.get(tabId);
+    if (!s) return;
+    s.runId++;
+    clearSessionTimer(s);
+    resetPendingDone(s);
+    resetPendingReq(s);
+    s.autoSawGenerating = false;
+    s.justStarted = false;
+    s.retryAt = 0;
+    s.pendingErrorFp = '';
+    s.serveFiles = false;
+    s.recoverErrors = false;
+    s.state = nextState;
+    s.phase = '';
+    chrome.tabs?.update?.(tabId, { autoDiscardable: true })?.catch?.(() => {});
+    if (nextState === 'idle') sessions.delete(tabId);
+    else s.statusMsg = message ? { text: message, tone, showUndo: false } : null;
+    if (isViewing(tabId) || viewedTabId == null) {
+      $('auto-toggle').checked = false;
+      $('auto-recover').checked = false;
+      if (s) s.attention = null;
+      updateAutoMeta();
+      if (message) say(message, tone);
+    } else if (s && attention) {
+      s.attention = attention;
+    }
+    renderSessionStrip();
+  }
+  function stopActiveIfRunning(tabId) {
+    const s = tabId != null ? sessions.get(tabId) : null;
+    if (s && isActiveState(s.state)) stopSession(tabId, 'idle');
+  }
+  function stopAllSessions(nextState = 'idle') {
+    for (const tabId of [...sessions.keys()]) stopSession(tabId, nextState);
+  }
+  function clearAllSessions() {
+    for (const [tabId, s] of [...sessions.entries()]) {
+      s.runId++;
+      clearSessionTimer(s);
+      chrome.tabs?.update?.(tabId, { autoDiscardable: true })?.catch?.(() => {});
+    }
+    sessions.clear();
     $('auto-toggle').checked = false;
+    $('auto-recover').checked = false;
     updateAutoMeta();
-    if (message) say(message, tone);
+    renderSessionStrip();
   }
-  function stopAutoIfActive() {
-    if (autoState === 'polling' || autoState === 'awaiting_wrap_up') stopAuto('idle');
-  }
-  function scheduleAutoPoll(runId = autoRunId) {
-    clearAutoTimer();
-    if (runId !== autoRunId || (autoState !== 'polling' && autoState !== 'awaiting_wrap_up')) return;
-    autoTimer = setTimeout(() => {
-      autoTimer = null;
-      if (runId === autoRunId) pollAutoStep();
-    }, AUTO_POLL_MS);
+  function scheduleAutoPoll(s, runId = s?.runId, delayMs = AUTO_POLL_MS) {
+    if (!s) return;
+    clearSessionTimer(s);
+    if (runId !== s.runId || !isActiveState(s.state)) return;
+    s.timer = setTimeout(() => {
+      s.timer = null;
+      if (runId === s.runId) pollAutoStep(s.tabId);
+    }, Math.max(50, delayMs));
   }
   function pathDisplay(key) {
     return inventoryByKey.get(key)?.path || key;
   }
-  function seedSentFilesFromBaseline() {
-    sentFiles.clear();
-    for (const key of baseline.keys()) sentFiles.set(key, pathDisplay(key));
+  function seedSentFilesFromBaseline(s) {
+    if (!s) return;
+    s.sentFiles.clear();
+    for (const key of baseline.keys()) s.sentFiles.set(key, pathDisplay(key));
   }
-  function getAllSentFiles() {
-    const merged = new Map(sentFiles);
+  function getAllSentFiles(s) {
+    const merged = new Map(s?.sentFiles || []);
     for (const key of baseline.keys()) {
       if (!merged.has(key)) merged.set(key, pathDisplay(key));
     }
     return [...merged.values()];
   }
-  function openHandoffPane({ folder, originalTask, sentFiles: filesList, pendingRequests, latestReplyText, usedTokens, limitTokens }) {
-    $('handoff-prompt').value = buildContinuationPrompt({
+  function openHandoffPane({ folder, originalTask, sentFiles: filesList, pendingRequests, latestReplyText, usedTokens, limitTokens }, tabId = null) {
+    const promptText = buildContinuationPrompt({
       folder,
       originalTask,
       sentFiles: filesList,
@@ -1119,180 +1324,341 @@
       usedTokens,
       limitTokens
     });
-    $('handoff-pane').hidden = false;
+    const s = tabId != null ? sessions.get(tabId) : null;
+    if (s) s.handoffData = { promptText };
+    if (tabId == null || isViewing(tabId) || viewedTabId == null) {
+      $('handoff-prompt').value = promptText;
+      $('handoff-pane').hidden = false;
+      handoffTabId = tabId;
+    }
+    return promptText;
   }
   function getThresholdTokens() {
     const raw = Number($('auto-threshold').value || 850);
     return (Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_TOKEN_THRESHOLD / 1000) * 1000;
   }
+  function getRecoverDelayMs() {
+    const raw = Number($('auto-recover-delay').value || 20);
+    return Math.max(2, Number.isFinite(raw) ? raw : 20) * 1000;
+  }
+  async function syncPanelToTab(nextTabId) {
+    if (nextTabId == null || nextTabId === viewedTabId) return;
+    const prev = activeSession();
+    if (prev && handoffTabId === viewedTabId && !$('handoff-pane').hidden) {
+      prev.handoffData = { promptText: $('handoff-prompt').value };
+    }
+    viewedTabId = nextTabId;
+    if (requestsTabId != null) clearRequests();
+    if (stagedReply?.tabId != null) clearReview();
+    if (handoffTabId != null) { handoffTabId = null; $('handoff-pane').hidden = true; }
+    const next = sessions.get(nextTabId) || null;
+    $('auto-toggle').checked = !!(next && next.serveFiles && isActiveState(next.state));
+    $('auto-recover').checked = !!(next && next.recoverErrors && isActiveState(next.state));
+    updateAutoMeta();
+    if (next?.requestsData) {
+      await showRequests(next.requestsData.asked, next.requestsData.classified, next.requestsData.askedDirs, nextTabId);
+    }
+    if (next?.stagedData) {
+      await stageReplyFiles(next.stagedData.files, next.stagedData.replyId, nextTabId);
+    }
+    if (next?.handoffData) {
+      $('handoff-prompt').value = next.handoffData.promptText || '';
+      $('handoff-pane').hidden = false;
+      handoffTabId = nextTabId;
+    }
+    if (next?.attention && next?.statusMsg) {
+      say(next.statusMsg.text, next.statusMsg.tone);
+      next.attention = null;
+    }
+    renderSessionStrip();
+  }
 
-  async function pollAutoStep() {
-    clearAutoTimer();
-    if (busy || autoInFlight) return;
-    if (autoState !== 'polling' && autoState !== 'awaiting_wrap_up') return;
-    if (!dir || needsReconnect || !autoTabId) {
-      stopAuto('paused', needsReconnect ? 'Auto-serve paused: reconnect folder.' : 'Auto-serve paused: no folder or pinned tab.', 'warn');
+  async function pollAutoStep(targetTabId = null) {
+    const tabId = targetTabId ?? viewedTabId ?? [...sessions.keys()][0];
+    const session = tabId != null ? sessions.get(tabId) : null;
+    if (!session) return;
+    clearSessionTimer(session);
+    if (session.inFlight) return;
+    if (!isActiveState(session.state)) return;
+    if (busy) { scheduleAutoPoll(session, session.runId); return; }
+    if (session.serveFiles && (!dir || needsReconnect)) {
+      stopSession(tabId, 'paused', needsReconnect ? 'Auto-serve paused: reconnect folder.' : 'Auto-serve paused: no folder linked.', 'warn', { attention: 'paused' });
       return;
     }
-    const runId = autoRunId, tabId = autoTabId;
-    const stale = () => runId !== autoRunId || (autoState !== 'polling' && autoState !== 'awaiting_wrap_up');
-    autoInFlight = true;
+    const runId = session.runId;
+    const stale = () => runId !== session.runId || !isActiveState(session.state);
+    session.inFlight = true;
     try {
-      const st = await agentOnTab(tabId, 'status', { inventoryPaths: cachedInventoryPaths });
+      const st = await agentOnTab(tabId, 'status', { inventoryPaths: cachedInventoryPaths, sawGeneration: session.autoSawGenerating });
       if (stale()) return;
-      if (busy) { scheduleAutoPoll(runId); return; }
+      if (busy) { scheduleAutoPoll(session, runId); return; }
 
       const tokenUsage = st.tokenUsage || { used: 0, limit: DEFAULT_TOKEN_LIMIT, source: 'estimated' };
-      lastTokenUsage = tokenUsage;
-      if (st.originalTask) lastOriginalTask = st.originalTask;
-      if (st.replyText) lastReplyText = st.replyText;
-      updateAutoMeta();
+      session.lastTokenUsage = tokenUsage;
+      if (st.originalTask) session.lastOriginalTask = st.originalTask;
+      if (st.replyText) session.lastReplyText = st.replyText;
+      if (isViewing(tabId)) updateAutoMeta();
 
       const reqs = st.requests || [], dirReqs = st.dirRequests || [];
       const fingerprint = st.replyFingerprint || `${st.replyId ?? ''}:${reqs.length}:${dirReqs.length}:${(st.replyText || '').length}`;
       // Pre-send grace: if user enabled Auto-serve while still composing a draft (with no active requests to serve yet),
       // ignore the stale prior reply and wait for them to send their draft.
-      if (autoJustStarted && st.draftNonEmpty && !st.generating && st.hasReply && !reqs.length && !dirReqs.length) {
-        autoJustStarted = false;
-        handledReplies.add(fingerprint);
-        autoPhase = 'Waiting for draft send…';
-        updateAutoMeta();
-        scheduleAutoPoll(runId);
+      if (session.justStarted && st.draftNonEmpty && !st.generating && st.hasReply && !reqs.length && !dirReqs.length && !st.replyError) {
+        session.justStarted = false;
+        session.handledReplies.add(fingerprint);
+        session.phase = 'Waiting for draft send…';
+        if (isViewing(tabId)) updateAutoMeta();
+        scheduleAutoPoll(session, runId);
         return;
       }
-      autoJustStarted = false;
-      if (st.generating || !st.hasReply || handledReplies.has(fingerprint)) {
-        resetPendingDone();
-        resetPendingReq();
-        if (st.generating) autoSawGenerating = true;
-        autoPhase = st.generating ? 'AI generating…' : (!st.hasReply ? 'Waiting for reply…' : 'Watching…');
-        updateAutoMeta();
-        scheduleAutoPoll(runId);
+      session.justStarted = false;
+
+      if (st.generating) {
+        resetPendingDone(session);
+        resetPendingReq(session);
+        session.retryAt = 0;
+        session.pendingErrorFp = '';
+        if (session.state === 'retry_countdown') session.state = 'polling';
+        session.autoSawGenerating = true;
+        session.phase = 'AI generating…';
+        if (isViewing(tabId)) updateAutoMeta();
+        renderSessionStrip();
+        scheduleAutoPoll(session, runId);
         return;
       }
 
-      if (autoState === 'awaiting_wrap_up') {
-        if (st.replyError) {
-          handledReplies.add(fingerprint);
-          stopAuto('paused', `Auto-serve paused: wrap-up failed (${st.replyError}).`, 'warn');
+      // Error detection & Auto-recovery (works for both Auto-serve and standalone Error-recover)
+      if (st.replyError && !reqs.length && !dirReqs.length) {
+        const errType = st.replyErrorType || 'retryable';
+        if (!session.recoverErrors || errType === 'fatal' || session.errorRetries >= MAX_ERROR_RETRIES) {
+          if (fingerprint) session.handledReplies.add(fingerprint);
+          let errMsg;
+          if (errType === 'fatal') errMsg = `Auto-serve paused: fatal chat error (${st.replyError}).`;
+          else if (session.recoverErrors && session.errorRetries >= MAX_ERROR_RETRIES) errMsg = `Auto-recover paused: max retries (${MAX_ERROR_RETRIES}) reached (${st.replyError}).`;
+          else if (session.state === 'awaiting_wrap_up') errMsg = `Auto-serve paused: wrap-up failed (${st.replyError}).`;
+          else errMsg = `Auto-serve paused: chat returned an error (${st.replyError}).`;
+          stopSession(tabId, 'paused', errMsg, 'warn', { attention: 'paused' });
           return;
         }
-        if (pendingDoneFingerprint !== fingerprint) {
-          pendingDoneFingerprint = fingerprint;
-          pendingDonePolls = 1;
-          autoPhase = 'Settling…';
-          updateAutoMeta();
-          scheduleAutoPoll(runId);
+        if (st.draftNonEmpty) {
+          session.retryAt = 0;
+          session.phase = 'Error — holding (unsent draft)';
+          notifyView(tabId, `Error detected (${st.replyError}) — holding because chat box has unsent draft.`, 'warn', 'paused');
+          if (isViewing(tabId)) updateAutoMeta();
+          scheduleAutoPoll(session, runId);
           return;
         }
-        if (pendingDonePolls < SETTLE_POLLS) {
-          pendingDonePolls += 1;
-          autoPhase = 'Settling…';
-          updateAutoMeta();
-          scheduleAutoPoll(runId);
+        const delayMs = getRecoverDelayMs();
+        const errFp = fingerprint || ('err:' + st.replyError);
+        if (!session.retryAt || session.pendingErrorFp !== errFp) {
+          session.retryAt = Date.now() + delayMs;
+          session.pendingErrorFp = errFp;
+          session.retryErrorMsg = st.replyError;
+        }
+        session.state = 'retry_countdown';
+        const remMs = session.retryAt - Date.now();
+        if (remMs > 0) {
+          const remSec = Math.ceil(remMs / 1000);
+          session.phase = `Error! Continuing in ${remSec}s (${session.errorRetries + 1}/${MAX_ERROR_RETRIES})`;
+          notifyView(tabId, `Error detected (${st.replyError}) — sending "${RESUME_PROMPT}" in ${remSec}s…`, 'warn', 'retrying');
+          if (isViewing(tabId)) updateAutoMeta();
+          scheduleAutoPoll(session, runId, Math.min(1000, remMs));
           return;
         }
-        resetPendingDone();
+        if (busy) { scheduleAutoPoll(session, runId, 300); return; }
+        const fillRes = await agentOnTab(tabId, 'fill', { prompt: RESUME_PROMPT, autoSend: true, rejectNonEmptyDraft: true, appendTaskMarker: false });
+        if (stale()) return;
+        if (fillRes?.draftBlocked) {
+          stopSession(tabId, 'paused', 'Auto-recover paused: chat box has unsent draft text.', 'warn', { attention: 'paused' });
+          return;
+        }
+        if (fillRes?.sendFailed || !fillRes?.ok) {
+          stopSession(tabId, 'paused', 'Auto-recover paused: ' + (fillRes?.error || 'could not submit continue prompt.'), 'warn', { attention: 'paused' });
+          return;
+        }
+        if (fingerprint) session.handledReplies.add(fingerprint);
+        session.errorRetries += 1;
+        session.retryAt = 0;
+        session.pendingErrorFp = '';
+        session.state = 'polling';
+        session.autoSawGenerating = true;
+        session.phase = `Resumed (${session.errorRetries}/${MAX_ERROR_RETRIES}) — waiting…`;
+        notifyView(tabId, `Auto-recovered (${session.errorRetries}/${MAX_ERROR_RETRIES}): sent "${RESUME_PROMPT}".`, 'ok');
+        if (isViewing(tabId)) updateAutoMeta();
+        scheduleAutoPoll(session, runId);
+        return;
+      }
+
+      // Standalone Auto-recover mode (no READ_FILE serving)
+      if (!session.serveFiles && session.recoverErrors) {
+        if (!st.hasReply || session.handledReplies.has(fingerprint)) {
+          resetPendingDone(session);
+          session.phase = 'Armed — watching for run…';
+          if (isViewing(tabId)) updateAutoMeta();
+          scheduleAutoPoll(session, runId);
+          return;
+        }
+        if (!session.autoSawGenerating) {
+          session.phase = 'Armed — watching for run…';
+          if (isViewing(tabId)) updateAutoMeta();
+          scheduleAutoPoll(session, runId);
+          return;
+        }
+        if (session.pendingDoneFingerprint !== fingerprint) {
+          session.pendingDoneFingerprint = fingerprint;
+          session.pendingDonePolls = 1;
+          session.phase = 'Checking result…';
+          if (isViewing(tabId)) updateAutoMeta();
+          scheduleAutoPoll(session, runId);
+          return;
+        }
+        if (session.pendingDonePolls < SETTLE_POLLS) {
+          session.pendingDonePolls += 1;
+          session.phase = 'Checking result…';
+          if (isViewing(tabId)) updateAutoMeta();
+          scheduleAutoPoll(session, runId);
+          return;
+        }
+        resetPendingDone(session);
+        session.errorRetries = 0;
+        session.handledReplies.add(fingerprint);
+        stopSession(tabId, 'done', 'Run finished cleanly with no errors.', 'ok', { attention: 'done' });
+        return;
+      }
+
+      if (!st.hasReply || session.handledReplies.has(fingerprint)) {
+        resetPendingDone(session);
+        resetPendingReq(session);
+        session.phase = !st.hasReply ? 'Waiting for reply…' : 'Watching…';
+        if (isViewing(tabId)) updateAutoMeta();
+        scheduleAutoPoll(session, runId);
+        return;
+      }
+
+      if (session.state === 'awaiting_wrap_up') {
+        if (session.pendingDoneFingerprint !== fingerprint) {
+          session.pendingDoneFingerprint = fingerprint;
+          session.pendingDonePolls = 1;
+          session.phase = 'Settling…';
+          if (isViewing(tabId)) updateAutoMeta();
+          scheduleAutoPoll(session, runId);
+          return;
+        }
+        if (session.pendingDonePolls < SETTLE_POLLS) {
+          session.pendingDonePolls += 1;
+          session.phase = 'Settling…';
+          if (isViewing(tabId)) updateAutoMeta();
+          scheduleAutoPoll(session, runId);
+          return;
+        }
+        resetPendingDone(session);
+        session.errorRetries = 0;
         if (st.files?.length) {
-          await stageReplyFiles(st.files, st.replyId, tabId);
-          if (stale()) return;
+          session.stagedData = { files: st.files, replyId: st.replyId };
+          if (isViewing(tabId)) {
+            await stageReplyFiles(st.files, st.replyId, tabId);
+            if (stale()) return;
+          }
         }
-        handledReplies.add(fingerprint);
+        session.handledReplies.add(fingerprint);
         openHandoffPane({
           folder: dir.name,
-          originalTask: st.originalTask || lastOriginalTask,
-          sentFiles: getAllSentFiles(),
-          pendingRequests: deferredRequests,
-          latestReplyText: st.replyText || lastReplyText,
+          originalTask: st.originalTask || session.lastOriginalTask,
+          sentFiles: getAllSentFiles(session),
+          pendingRequests: session.deferredRequests,
+          latestReplyText: st.replyText || session.lastReplyText,
           usedTokens: tokenUsage.used,
           limitTokens: tokenUsage.limit || DEFAULT_TOKEN_LIMIT
-        });
-        stopAuto('done', st.files?.length
+        }, tabId);
+        stopSession(tabId, 'done', st.files?.length
           ? 'Wrap-up reply received and staged for review. Continuation prompt is ready below.'
-          : 'Wrap-up reply received. Continuation prompt is ready below.', 'ok');
+          : 'Wrap-up reply received. Continuation prompt is ready below.', 'ok', { attention: 'handoff' });
         return;
       }
 
       if (reqs.length === 0 && dirReqs.length === 0) {
-        if (st.replyError) {
-          handledReplies.add(fingerprint);
-          stopAuto('paused', `Auto-serve paused: chat returned an error (${st.replyError}).`, 'warn');
+        if (session.pendingDoneFingerprint !== fingerprint) {
+          session.pendingDoneFingerprint = fingerprint;
+          session.pendingDonePolls = 1;
+          session.phase = 'Settling…';
+          if (isViewing(tabId)) updateAutoMeta();
+          scheduleAutoPoll(session, runId);
           return;
         }
-        if (pendingDoneFingerprint !== fingerprint) {
-          pendingDoneFingerprint = fingerprint;
-          pendingDonePolls = 1;
-          autoPhase = 'Settling…';
-          updateAutoMeta();
-          scheduleAutoPoll(runId);
+        if (session.pendingDonePolls < SETTLE_POLLS) {
+          session.pendingDonePolls += 1;
+          session.phase = 'Settling…';
+          if (isViewing(tabId)) updateAutoMeta();
+          scheduleAutoPoll(session, runId);
           return;
         }
-        if (pendingDonePolls < SETTLE_POLLS) {
-          pendingDonePolls += 1;
-          autoPhase = 'Settling…';
-          updateAutoMeta();
-          scheduleAutoPoll(runId);
-          return;
-        }
-        resetPendingDone();
+        resetPendingDone(session);
+        session.errorRetries = 0;
         if (st.files?.length) {
-          await stageReplyFiles(st.files, st.replyId, tabId);
-          if (stale()) return;
+          session.stagedData = { files: st.files, replyId: st.replyId };
+          if (isViewing(tabId)) {
+            await stageReplyFiles(st.files, st.replyId, tabId);
+            if (stale()) return;
+          }
         }
-        handledReplies.add(fingerprint);
-        stopAuto('done', 'Auto-serve complete: chat stopped requesting files.' + (st.files?.length ? ' Review staged changes below.' : ''), 'ok');
+        session.handledReplies.add(fingerprint);
+        stopSession(tabId, 'done', 'Auto-serve complete: chat stopped requesting files.' + (st.files?.length ? ' Review staged changes below.' : ''), 'ok', { attention: st.files?.length ? 'edits' : 'done' });
         return;
       }
-      resetPendingDone();
+      resetPendingDone(session);
       // If the reply just finished generating, require 1 unchanged poll (~1.5s) before
       // acting on READ_FILE/LIST_DIR so a still-flushing last line (e.g. "deadlock-cu") is never truncated.
-      if (autoSawGenerating && pendingReqFingerprint !== fingerprint) {
-        pendingReqFingerprint = fingerprint;
-        autoPhase = 'Settling requests…';
-        updateAutoMeta();
-        scheduleAutoPoll(runId);
+      if (session.autoSawGenerating && session.pendingReqFingerprint !== fingerprint) {
+        session.pendingReqFingerprint = fingerprint;
+        session.phase = 'Settling requests…';
+        if (isViewing(tabId)) updateAutoMeta();
+        scheduleAutoPoll(session, runId);
         return;
       }
-      autoSawGenerating = false;
+      session.autoSawGenerating = false;
 
-      if (autoRounds >= MAX_AUTO_ROUNDS) {
-        stopAuto('paused', `Auto-serve paused: reached maximum of ${MAX_AUTO_ROUNDS} rounds.`, 'warn');
+      if (session.rounds >= MAX_AUTO_ROUNDS) {
+        stopSession(tabId, 'paused', `Auto-serve paused: reached maximum of ${MAX_AUTO_ROUNDS} rounds.`, 'warn', { attention: 'paused' });
         return;
       }
       const reqKey = JSON.stringify([
         ...[...new Set(reqs.map(p => 'F:' + pathKey(p)))].sort(),
         ...[...new Set(dirReqs.map(d => 'D:' + pathKey(d)))].sort()
       ]);
-      if (seenRequestKeys.has(reqKey)) {
+      if (session.seenRequestKeys.has(reqKey)) {
         const dupClassified = await classifyRequests(reqs, dirReqs);
-        if (!stale()) await showRequests(reqs, dupClassified, dirReqs);
-        stopAuto('paused', 'Auto-serve paused: AI repeated a previous request batch.', 'warn');
+        if (stale()) return;
+        session.requestsData = { asked: reqs, classified: dupClassified, askedDirs: dirReqs };
+        if (isViewing(tabId)) await showRequests(reqs, dupClassified, dirReqs, tabId);
+        stopSession(tabId, 'paused', 'Auto-serve paused: AI repeated a previous request batch.', 'warn', { attention: 'paused' });
         return;
       }
 
       const classified = await classifyRequests(reqs, dirReqs);
       if (stale()) return;
-      if (busy) { scheduleAutoPoll(runId); return; }
+      if (busy) { scheduleAutoPoll(session, runId); return; }
 
-      if (autoRounds > 0 && classified.some(r => r.state === 'missing') && pendingReqFingerprint !== fingerprint) {
-        pendingReqFingerprint = fingerprint;
-        autoPhase = 'Settling requests…';
-        updateAutoMeta();
-        scheduleAutoPoll(runId);
+      if (session.rounds > 0 && classified.some(r => r.state === 'missing') && session.pendingReqFingerprint !== fingerprint) {
+        session.pendingReqFingerprint = fingerprint;
+        session.phase = 'Settling requests…';
+        if (isViewing(tabId)) updateAutoMeta();
+        scheduleAutoPoll(session, runId);
         return;
       }
-      resetPendingReq();
+      resetPendingReq(session);
 
       if (classified.some(r => r.state === 'secret')) {
-        await showRequests(reqs, classified, dirReqs);
+        session.requestsData = { asked: reqs, classified, askedDirs: dirReqs };
+        if (isViewing(tabId)) await showRequests(reqs, classified, dirReqs, tabId);
         if (stale()) return;
-        stopAuto('paused', 'Auto-serve paused: requested file may contain a secret. Review and send manually below.', 'warn');
+        stopSession(tabId, 'paused', 'Auto-serve paused: requested file may contain a secret. Review and send manually below.', 'warn', { attention: 'paused' });
         return;
       }
       if (st.draftNonEmpty) {
-        await showRequests(reqs, classified, dirReqs);
+        session.requestsData = { asked: reqs, classified, askedDirs: dirReqs };
+        if (isViewing(tabId)) await showRequests(reqs, classified, dirReqs, tabId);
         if (stale()) return;
-        stopAuto('paused', 'Auto-serve paused: chat box has unsent draft text.', 'warn');
+        stopSession(tabId, 'paused', 'Auto-serve paused: chat box has unsent draft text.', 'warn', { attention: 'paused' });
         return;
       }
 
@@ -1307,57 +1673,61 @@
       const unavailable = classified.filter(r => r.kind === 'file' && (r.state === 'missing' || r.state === 'blocked')).map(r => ({ path: r.spec || r.path, reason: r.note }));
       const unavailableDirs = classified.filter(r => r.kind === 'dir' && (r.state === 'missing' || r.state === 'blocked')).map(r => ({ path: r.spec || r.path, reason: r.note }));
       if (foundFiles.length === 0 && foundDirs.length === 0 && unavailable.length === 0 && unavailableDirs.length === 0) {
-        stopAuto('paused', 'Auto-serve paused: no sendable files or folders in request.', 'warn');
+        stopSession(tabId, 'paused', 'Auto-serve paused: no sendable files or folders in request.', 'warn', { attention: 'paused' });
         return;
       }
 
       const prompt = buildContext({ folder: dir.name, files: foundFiles, dirs: foundDirs, followUp: true, unavailable, unavailableDirs });
       if (bytes(prompt) > LIMIT) {
-        await showRequests(reqs, classified, dirReqs);
+        session.requestsData = { asked: reqs, classified, askedDirs: dirReqs };
+        if (isViewing(tabId)) await showRequests(reqs, classified, dirReqs, tabId);
         if (stale()) return;
-        stopAuto('paused', 'Auto-serve paused: requested items exceed 2 MB. Select fewer items manually below.', 'warn');
+        stopSession(tabId, 'paused', 'Auto-serve paused: requested items exceed 2 MB. Select fewer items manually below.', 'warn', { attention: 'paused' });
         return;
       }
 
       const thresholdTokens = getThresholdTokens();
       const projectedTokens = tokenUsage.used + estimateTokens(prompt);
       if (projectedTokens >= thresholdTokens) {
-        deferredRequests = [...reqs, ...dirReqs.map(d => 'LIST_DIR: ' + d)];
+        session.deferredRequests = [...reqs, ...dirReqs.map(d => 'LIST_DIR: ' + d)];
         const wrapUp = buildWrapUpPrompt({
           usedTokens: tokenUsage.used,
           limitTokens: tokenUsage.limit || DEFAULT_TOKEN_LIMIT,
-          pendingRequests: deferredRequests,
-          originalTask: lastOriginalTask
+          pendingRequests: session.deferredRequests,
+          originalTask: session.lastOriginalTask
         });
         if (stale()) return;
-        if (busy) { scheduleAutoPoll(runId); return; }
+        if (busy) { scheduleAutoPoll(session, runId); return; }
         const fillRes = await agentOnTab(tabId, 'fill', { prompt: wrapUp, autoSend: true, rejectNonEmptyDraft: true });
         if (stale()) return;
-        if (fillRes?.draftBlocked) { stopAuto('paused', 'Auto-serve paused: chat box has unsent draft text.', 'warn'); return; }
-        if (fillRes?.sendFailed || !fillRes?.ok) { stopAuto('paused', 'Auto-serve paused: ' + (fillRes?.error || 'could not submit wrap-up prompt.'), 'warn'); return; }
-        handledReplies.add(fingerprint);
-        autoState = 'awaiting_wrap_up';
-        updateAutoMeta();
-        say('Near token limit — sent wrap-up prompt; waiting for final reply...', 'info');
-        scheduleAutoPoll(runId);
+        if (fillRes?.draftBlocked) { stopSession(tabId, 'paused', 'Auto-serve paused: chat box has unsent draft text.', 'warn', { attention: 'paused' }); return; }
+        if (fillRes?.sendFailed || !fillRes?.ok) { stopSession(tabId, 'paused', 'Auto-serve paused: ' + (fillRes?.error || 'could not submit wrap-up prompt.'), 'warn', { attention: 'paused' }); return; }
+        session.handledReplies.add(fingerprint);
+        session.state = 'awaiting_wrap_up';
+        session.phase = 'Waiting for wrap-up…';
+        notifyView(tabId, 'Near token limit — sent wrap-up prompt; waiting for final reply...', 'info');
+        if (isViewing(tabId)) updateAutoMeta();
+        scheduleAutoPoll(session, runId);
         return;
       }
 
       if (stale()) return;
-      if (busy) { scheduleAutoPoll(runId); return; }
+      if (busy) { scheduleAutoPoll(session, runId); return; }
       const fillRes = await agentOnTab(tabId, 'fill', { prompt, autoSend: true, rejectNonEmptyDraft: true });
       if (stale()) return;
-      if (fillRes?.draftBlocked) { stopAuto('paused', 'Auto-serve paused: chat box has unsent draft text.', 'warn'); return; }
-      if (fillRes?.sendFailed || !fillRes?.ok) { stopAuto('paused', 'Auto-serve paused: ' + (fillRes?.error || 'could not submit requested items.'), 'warn'); return; }
+      if (fillRes?.draftBlocked) { stopSession(tabId, 'paused', 'Auto-serve paused: chat box has unsent draft text.', 'warn', { attention: 'paused' }); return; }
+      if (fillRes?.sendFailed || !fillRes?.ok) { stopSession(tabId, 'paused', 'Auto-serve paused: ' + (fillRes?.error || 'could not submit requested items.'), 'warn', { attention: 'paused' }); return; }
+      if (busy) { scheduleAutoPoll(session, runId); return; }
 
-      handledReplies.add(fingerprint);
-      seenRequestKeys.add(reqKey);
-      autoRounds += 1;
-      autoSentCount += foundFiles.length + foundDirs.length;
-      autoPhase = 'Waiting for reply…';
+      session.handledReplies.add(fingerprint);
+      session.seenRequestKeys.add(reqKey);
+      session.rounds += 1;
+      session.errorRetries = 0;
+      session.sentCount += foundFiles.length + foundDirs.length;
+      session.phase = 'Waiting for reply…';
       for (const f of foundFiles) {
         baseline.set(pathKey(f.filePath), f.fullContent);
-        sentFiles.set(pathKey(f.filePath), f.filePath);
+        session.sentFiles.set(pathKey(f.filePath), f.filePath);
         const listed = inventoryByKey.get(pathKey(f.filePath));
         if (listed) {
           if (listed.tokens == null && f.fullContent != null) {
@@ -1370,30 +1740,79 @@
       updateContextLabel();
       await saveSession();
       if (stale()) return;
-      updateAutoMeta();
+      if (isViewing(tabId)) updateAutoMeta();
       const summaryParts = [
         foundFiles.length && `${foundFiles.length} file${foundFiles.length === 1 ? '' : 's'}`,
         foundDirs.length && `${foundDirs.length} folder${foundDirs.length === 1 ? '' : 's'}`
       ].filter(Boolean);
-      say(summaryParts.length
-        ? `Auto-sent ${summaryParts.join(' & ')} (round ${autoRounds}). Waiting for reply…`
-        : `Auto-sent unavailable notice for ${unavailable.length + unavailableDirs.length} item${unavailable.length + unavailableDirs.length === 1 ? '' : 's'} (round ${autoRounds}). Waiting for reply…`, 'ok');
-      scheduleAutoPoll(runId);
+      notifyView(tabId, summaryParts.length
+        ? `Auto-sent ${summaryParts.join(' & ')} (round ${session.rounds}). Waiting for reply…`
+        : `Auto-sent unavailable notice for ${unavailable.length + unavailableDirs.length} item${unavailable.length + unavailableDirs.length === 1 ? '' : 's'} (round ${session.rounds}). Waiting for reply…`, 'ok');
+      scheduleAutoPoll(session, runId);
     } catch (e) {
       if (stale()) return;
       const tone = e.tabGone || /not a supported AI chat|closed/i.test(e.message) ? 'warn' : 'error';
-      stopAuto('paused', (e.tabGone || /not a supported AI chat/i.test(e.message) ? 'Auto-serve stopped: ' : 'Auto-serve paused: ') + e.message, tone);
+      stopSession(tabId, 'paused', (e.tabGone || /not a supported AI chat/i.test(e.message) ? 'Auto-serve stopped: ' : 'Auto-serve paused: ') + e.message, tone, { attention: 'paused' });
     } finally {
-      autoInFlight = false;
+      session.inFlight = false;
     }
   }
 
+  async function startSessionOnTab(tabId, { serveFiles = false, recoverErrors = false, preserveCounters = false, knownTab = null } = {}) {
+    if (serveFiles) await permission();
+    const tab = knownTab || await chrome.tabs.get(tabId);
+    await ensureAgent(tab);
+    let s = sessions.get(tab.id);
+    if (!s || !preserveCounters) {
+      if (s) { s.runId++; clearSessionTimer(s); }
+      s = createSession(tab.id, tab.url ? new URL(tab.url).hostname : 'chat tab');
+      sessions.set(tab.id, s);
+      seedSentFilesFromBaseline(s);
+    } else {
+      s.runId++;
+      clearSessionTimer(s);
+      resetPendingDone(s);
+      resetPendingReq(s);
+    }
+    s.serveFiles = !!serveFiles;
+    s.recoverErrors = !!recoverErrors;
+    s.state = 'polling';
+    s.phase = s.serveFiles ? 'Watching…' : 'Armed — watching for errors…';
+    s.justStarted = s.serveFiles;
+    s.attention = null;
+    s.requestsData = null;
+    if (!pinnedTab || tab.id === pinnedTab) viewedTabId = tab.id;
+    chrome.tabs?.update?.(tab.id, { autoDiscardable: false })?.catch?.(() => {});
+    if (isViewing(tab.id)) {
+      $('auto-toggle').checked = s.serveFiles;
+      $('auto-recover').checked = s.recoverErrors;
+      updateAutoMeta();
+      say(s.serveFiles
+        ? `Auto-serve started on ${s.tabHost}. Watching for READ_FILE requests…`
+        : `Error auto-recover armed on ${s.tabHost}. Watching for errors…`, 'info');
+    }
+    renderSessionStrip();
+    await pollAutoStep(tab.id);
+  }
+
   $('auto-toggle').onchange = async () => {
-    if (!$('auto-toggle').checked) {
-      stopAuto('paused', 'Auto-serve stopped.', 'info');
+    const wantServe = $('auto-toggle').checked;
+    const wantRecover = $('auto-recover').checked;
+    if (!wantServe) {
+      const s = activeSession();
+      if (s && isActiveState(s.state) && wantRecover) {
+        s.serveFiles = false;
+        s.phase = 'Armed — watching for errors…';
+        updateAutoMeta();
+        renderSessionStrip();
+        say('Auto-serve stopped (error auto-recover still active).', 'info');
+      } else if (viewedTabId != null) {
+        stopSession(viewedTabId, 'paused', 'Auto-serve stopped.', 'info');
+      }
       return;
     }
-    if (busy || autoInFlight) {
+    const existing = activeSession();
+    if (busy || existing?.inFlight) {
       $('auto-toggle').checked = false;
       say('Wait for the current action to finish before starting Auto-serve.', 'warn');
       return;
@@ -1404,58 +1823,91 @@
       return;
     }
     try {
-      await permission();
       const tab = await chatTab();
-      await ensureAgent(tab);
       if (!$('auto-toggle').checked) return;
-      autoRunId++;
-      clearAutoTimer();
-      resetPendingDone();
-      resetPendingReq();
-      autoSawGenerating = false;
-      autoTabId = tab.id;
-      autoTabHost = tab.url ? new URL(tab.url).hostname : 'chat tab';
-      autoPhase = 'Watching…';
-      autoJustStarted = true;
-      autoState = 'polling';
-      autoRounds = 0;
-      autoSentCount = 0;
-      handledReplies = new Set();
-      deferredRequests = [];
-      seenRequestKeys = new Set();
-      lastTokenUsage = null;
-      lastOriginalTask = '';
-      lastReplyText = '';
-      seedSentFilesFromBaseline();
-      updateAutoMeta();
-      say(`Auto-serve started on ${autoTabHost}. Watching for READ_FILE requests…`, 'info');
-      await pollAutoStep();
+      if (existing && isActiveState(existing.state) && existing.tabId === tab?.id) {
+        existing.serveFiles = true;
+        existing.recoverErrors = wantRecover;
+        existing.justStarted = true;
+        seedSentFilesFromBaseline(existing);
+        updateAutoMeta();
+        renderSessionStrip();
+        say(`Auto-serve enabled on ${existing.tabHost}. Watching for READ_FILE requests…`, 'info');
+        await pollAutoStep(tab.id);
+        return;
+      }
+      await startSessionOnTab(tab.id, { serveFiles: true, recoverErrors: wantRecover, knownTab: tab });
     } catch (e) {
-      stopAuto('idle', e.message, 'error');
+      if (viewedTabId != null && sessions.has(viewedTabId)) stopSession(viewedTabId, 'idle', e.message, 'error');
+      else { $('auto-toggle').checked = false; updateAutoMeta(); say(e.message, 'error'); }
     }
   };
-  $('auto-stop').onclick = () => { stopAuto('paused', 'Auto-serve stopped.', 'info'); };
+  $('auto-recover').onchange = async () => {
+    const wantRecover = $('auto-recover').checked;
+    const s = activeSession();
+    if (!wantRecover) {
+      if (s && isActiveState(s.state)) {
+        s.recoverErrors = false;
+        s.retryAt = 0;
+        s.pendingErrorFp = '';
+        if (s.state === 'retry_countdown') s.state = 'polling';
+        if (!s.serveFiles) stopSession(s.tabId, 'paused', 'Error auto-recover stopped.', 'info');
+        else { updateAutoMeta(); renderSessionStrip(); say('Error auto-recover disabled (Auto-serve still active).', 'info'); }
+      }
+      return;
+    }
+    if (busy || s?.inFlight) {
+      $('auto-recover').checked = false;
+      say('Wait for the current action to finish before arming Error auto-recover.', 'warn');
+      return;
+    }
+    if (s && isActiveState(s.state)) {
+      s.recoverErrors = true;
+      updateAutoMeta();
+      renderSessionStrip();
+      say('Error auto-recover enabled for this session.', 'info');
+      return;
+    }
+    try {
+      const tab = await chatTab();
+      if (!$('auto-recover').checked) return;
+      await startSessionOnTab(tab.id, { serveFiles: $('auto-toggle').checked, recoverErrors: true, knownTab: tab });
+    } catch (e) {
+      $('auto-recover').checked = false;
+      updateAutoMeta();
+      say(e.message, 'error');
+    }
+  };
+  $('auto-stop').onclick = () => {
+    if (viewedTabId != null && sessions.has(viewedTabId)) stopSession(viewedTabId, 'paused', 'Auto-serve stopped.', 'info');
+    else { $('auto-toggle').checked = false; $('auto-recover').checked = false; updateAutoMeta(); }
+  };
   action('build-handoff', async () => {
     if (!dir) throw Error('Link a folder first.');
-    let st = null;
+    let st = null, targetId = viewedTabId;
     try {
-      const payload = { inventoryPaths: inventory.map(f => f.path) };
-      st = autoTabId ? await agentOnTab(autoTabId, 'status', payload) : await agent('status', payload);
+      const payload = { inventoryPaths: cachedInventoryPaths };
+      const tab = await chatTab();
+      targetId = tab?.id ?? viewedTabId;
+      st = targetId != null ? await agentOnTab(targetId, 'status', payload, tab) : await agent('status', payload);
     } catch {}
-    const tokenUsage = st?.tokenUsage || lastTokenUsage || { used: 0, limit: DEFAULT_TOKEN_LIMIT, source: 'estimated' };
-    if (st?.tokenUsage) lastTokenUsage = st.tokenUsage;
-    if (st?.originalTask) lastOriginalTask = st.originalTask;
-    if (st?.replyText) lastReplyText = st.replyText;
-    const pending = deferredRequests.length ? deferredRequests : (st?.requests || []);
+    const s = targetId != null ? sessions.get(targetId) : activeSession();
+    const tokenUsage = st?.tokenUsage || s?.lastTokenUsage || { used: 0, limit: DEFAULT_TOKEN_LIMIT, source: 'estimated' };
+    if (s) {
+      if (st?.tokenUsage) s.lastTokenUsage = st.tokenUsage;
+      if (st?.originalTask) s.lastOriginalTask = st.originalTask;
+      if (st?.replyText) s.lastReplyText = st.replyText;
+    }
+    const pending = s?.deferredRequests?.length ? s.deferredRequests : (st?.requests || []);
     openHandoffPane({
       folder: dir.name,
-      originalTask: st?.originalTask || lastOriginalTask,
-      sentFiles: getAllSentFiles(),
+      originalTask: st?.originalTask || s?.lastOriginalTask || '',
+      sentFiles: getAllSentFiles(s),
       pendingRequests: pending,
-      latestReplyText: st?.replyText || lastReplyText || $('source').value || '',
+      latestReplyText: st?.replyText || s?.lastReplyText || $('source').value || '',
       usedTokens: tokenUsage.used,
       limitTokens: tokenUsage.limit || DEFAULT_TOKEN_LIMIT
-    });
+    }, targetId);
     updateAutoMeta();
     say('Fresh-chat continuation prompt ready below.' + (review.length ? ' Save staged changes above before switching chats.' : ''), 'ok');
   });
@@ -1471,8 +1923,18 @@
     await agent('fill', { prompt: text, appendTaskMarker: false });
     say('Filled continuation prompt into the current chat draft.', 'ok');
   });
-  $('close-handoff').onclick = () => { $('handoff-pane').hidden = true; };
+  $('close-handoff').onclick = () => {
+    const s = handoffTabId != null ? sessions.get(handoffTabId) : activeSession();
+    if (s) { s.handoffData = null; if (s.attention === 'handoff') s.attention = null; }
+    handoffTabId = null;
+    $('handoff-pane').hidden = true;
+    renderSessionStrip();
+  };
 
-  promptFs.autoStep = pollAutoStep;
+  promptFs.autoStep = async (tabId = null) => {
+    if (tabId != null) return await pollAutoStep(tabId);
+    const active = [...sessions.values()].filter(s => isActiveState(s.state));
+    await Promise.all(active.map(s => pollAutoStep(s.tabId)));
+  };
   loadSession();
 })();

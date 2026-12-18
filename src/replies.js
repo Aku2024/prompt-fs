@@ -298,7 +298,22 @@
       }
     }
     if (display === 'contents' || (allowContainerWithShadow && node.shadowRoot)) return true;
-    return !node.getClientRects || node.getClientRects().length > 0;
+    if (!node.getClientRects || node.getClientRects().length > 0) return true;
+    // Background-tab layout fallback: Chrome may return empty clientRects when hidden/minimized.
+    const doc = node.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    if (doc?.hidden === true) {
+      let cur = node.parentElement || node.getRootNode?.()?.host || null;
+      while (cur && cur.nodeType === 1) {
+        if (cur.hidden || cur.getAttribute?.('aria-hidden') === 'true') return false;
+        if (typeof getComputedStyle === 'function') {
+          const st = getComputedStyle(cur);
+          if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+        }
+        cur = cur.parentElement || cur.getRootNode?.()?.host || null;
+      }
+      return true;
+    }
+    return false;
   }
 
   function collectNonExcludedElements(doc) {
@@ -475,19 +490,129 @@
     return parts.join('').replace(/\n{3,}/g, '\n\n').trim();
   }
 
-  function detectReplyError(scope) {
-    if (!scope) return '';
-    const errEl = scope.querySelector?.('ms-error-chunk, .error-message, [role="alert"]');
-    if (errEl && !excludedNode(errEl) && !errEl.closest?.('pre, code')) {
-      const msg = (errEl.innerText || errEl.textContent || '').replace(/\s+/g, ' ').trim();
-      if (msg) return msg.slice(0, 160);
+  const FATAL_ERR_RE = /context\s*length|token\s*limit|exceeds\s*the\s*maximum|sign\s*in|session\s*expired|api\s*key|billing/i;
+  const SYSTEM_ERR_RE = /model\s+isn['’]t\s+available|not\s+available\s+right\s+now|please\s+wait\s+a\s+minute|an\s+internal\s+error(?:\s+has\s+occurred)?|failed\s+to\s+generate|something\s+went\s+wrong|rate\s+limit|quota\s+exceeded|resource\s+exhausted|too\s+many\s+requests|model\s+(?:is\s+)?overloaded|deadline\s+exceeded|service\s+unavailable|network\s+error|failed\s+to\s+fetch|request\s+failed|content\s+blocked|response\s+blocked|error\s+occurred/i;
+  const ERROR_ICON_RE = /^(?:error|error_outline|report|report_problem|warning|warning_amber|cancel)$/i;
+
+  function isRedTextColor(colorStr) {
+    if (!colorStr) return false;
+    const m = String(colorStr).match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (!m) return false;
+    const r = parseInt(m[1], 10), g = parseInt(m[2], 10), b = parseInt(m[3], 10);
+    const a = m[4] !== undefined ? parseFloat(m[4]) : 1;
+    if (a < 0.35) return false;
+    return r >= 165 && (r - g) >= 48 && (r - b) >= 48;
+  }
+
+  function isInsideThoughtOrCode(node, stopAt) {
+    let cur = node;
+    while (cur && cur !== stopAt && cur.nodeType === 1) {
+      if (cur.matches?.(`${THOUGHT_SELECTOR}, [class*="thought-chunk" i], [class*="thought-panel" i], pre, code, ms-code-block, .code-block, ms-code-execution-result, [class*="code-execution" i], button, .turn-footer, .actions-container, ms-chat-turn-options, ms-turn-footer, .sr-only, .cdk-visually-hidden`)) {
+        return true;
+      }
+      if (cur.tagName === 'MAT-EXPANSION-PANEL') {
+        const txt = `${(cur.innerText || cur.textContent || '').slice(0, 120)} ${(cur.innerText || cur.textContent || '').slice(-80)}`;
+        if (/\b(?:thoughts|model thoughts|thinking)\b/i.test(txt)) return true;
+      }
+      cur = cur.parentElement;
     }
-    const raw = extractLatestReplyText(scope);
-    const body = raw.replace(/^model\s*(?:[·•]\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?\s*/i, '').trim();
-    if (body && body.length <= 300 && /^(?:an internal error has occurred|something went wrong|rate limit exceeded|quota exceeded|resource exhausted|failed to generate|model overloaded|the model is overloaded|network error|request failed|content blocked|response blocked)/i.test(body)) {
-      return body.replace(/\s+/g, ' ').slice(0, 160);
+    return false;
+  }
+
+  function getNonThoughtText(root) {
+    if (!root) return '';
+    let out = '';
+    const walk = node => {
+      if (!node) return;
+      if (typeof node === 'string') { out += node; return; }
+      if (node.nodeType === 3) { out += node.nodeValue ?? node.textContent ?? ''; return; }
+      if (node.nodeType !== 1) return;
+      if (excludedNode(node) || isInsideThoughtOrCode(node, null)) return;
+      if (node.tagName === 'MAT-ICON') return;
+      const kids = node.childNodes?.length ? node.childNodes : node.children;
+      if (kids?.length) {
+        for (const child of kids) walk(child);
+      } else if (node.textContent) {
+        out += node.textContent;
+      }
+    };
+    walk(root);
+    return out.replace(/\s+/g, ' ').trim();
+  }
+
+  function classifyErr(msg) {
+    const clean = String(msg || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+    return { type: FATAL_ERR_RE.test(clean) ? 'fatal' : 'retryable', msg: clean };
+  }
+
+  function nodeColor(node) {
+    return (typeof getComputedStyle === 'function' && getComputedStyle(node)?.color) || node.style?.color || '';
+  }
+
+  function detectReplyErrorInfo(scope, doc = document, { sawGeneration = false } = {}) {
+    // 1. Visible global snackbar / toast / alert banners
+    for (const toast of doc?.querySelectorAll?.('mat-snack-bar-container, .mdc-snackbar__label, [role="alert"], .error-banner') || []) {
+      if (excludedNode(toast) || toast.closest?.('pre, code') || !isElementVisible(toast, false)) continue;
+      const t = (toast.innerText || toast.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!t) continue;
+      if (FATAL_ERR_RE.test(t) || SYSTEM_ERR_RE.test(t) || isRedTextColor(nodeColor(toast))) {
+        return classifyErr(t);
+      }
     }
-    return '';
+    if (!scope) return null;
+
+    // 2. (!) Material error icons inside scope (outside Thoughts & code blocks)
+    for (const ic of scope.querySelectorAll?.('mat-icon, .material-symbols-outlined, .material-symbols-rounded, .material-icons, .material-icons-outlined') || []) {
+      if (excludedNode(ic) || !isElementVisible(ic, false) || isInsideThoughtOrCode(ic, scope)) continue;
+      const iconName = (ic.innerText || ic.textContent || '').replace(/\s+/g, ' ').trim();
+      const isErrIcon = ERROR_ICON_RE.test(iconName);
+      const isRedIcon = isRedTextColor(nodeColor(ic));
+      if (isErrIcon || (isRedIcon && /error|info|report|warning/i.test(iconName))) {
+        const parentText = (ic.parentElement?.innerText || ic.parentElement?.textContent || '').replace(/\s+/g, ' ').replace(iconName, '').trim();
+        return classifyErr(parentText || 'Model error');
+      }
+    }
+
+    // 3. Explicit error containers inside scope (outside Thoughts & code)
+    for (const node of scope.querySelectorAll?.('ms-error-chunk, .model-error, .error-message, .turn-error, mat-error, [role="alert"]') || []) {
+      if (excludedNode(node) || !isElementVisible(node, false) || isInsideThoughtOrCode(node, scope)) continue;
+      const t = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t) return classifyErr(t);
+    }
+
+    // 4. Red error text (#ffb4ab / Material reds) outside Thoughts & code
+    let redTextFound = '';
+    const walkForRed = node => {
+      if (redTextFound || !node || node.nodeType !== 1) return;
+      if (excludedNode(node) || isInsideThoughtOrCode(node, scope) || node.tagName === 'MAT-ICON') return;
+      if (!isElementVisible(node, false)) return;
+      const hasDirectText = (node.childNodes && [...node.childNodes].some(n => n.nodeType === 3 && (n.nodeValue ?? n.textContent ?? '').trim().length > 0)) ||
+        (!node.children?.length && (node.textContent || '').trim().length > 0);
+      if (hasDirectText && isRedTextColor(nodeColor(node))) {
+        const t = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (t.length >= 3) { redTextFound = t; return; }
+      }
+      for (const child of node.children || []) {
+        walkForRed(child);
+        if (redTextFound) return;
+      }
+    };
+    walkForRed(scope);
+    if (redTextFound) return classifyErr(redTextFound);
+
+    // 5. Fallback: short system error wording or empty crashed turn after generation
+    const answerText = getNonThoughtText(scope).replace(/^model\s*(?:[·•]\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?\s*/i, '').trim();
+    if (sawGeneration && !answerText && !scope.querySelector?.('pre, code, ms-code-block')) {
+      return { type: 'retryable', msg: 'Empty model response after stop' };
+    }
+    if (answerText && answerText.length <= 300 && (FATAL_ERR_RE.test(answerText) || SYSTEM_ERR_RE.test(answerText))) {
+      return classifyErr(answerText);
+    }
+    return null;
+  }
+
+  function detectReplyError(scope, doc = document) {
+    return detectReplyErrorInfo(scope, doc)?.msg || '';
   }
 
   function estimateChatTokens(doc = document) {
@@ -501,7 +626,7 @@
     }
     let totalChars = 0;
     for (const turn of turns) {
-      if (turn.hidden || (turn.getClientRects && !turn.getClientRects().length)) continue;
+      if (!isElementVisible(turn, true)) continue;
       totalChars += (turn.innerText || turn.textContent || '').length;
     }
     return Math.ceil(totalChars / 4);
@@ -510,7 +635,7 @@
   Object.assign(promptFs, {
     detectLatestReply, assertReplyFinished, filesFromReply,
     parseTokenNumber, readTokenUsage, extractOriginalTask,
-    extractLatestReplyText, extractRequestText, detectReplyError,
+    extractLatestReplyText, extractRequestText, detectReplyError, detectReplyErrorInfo,
     estimateChatTokens, isGenerating
   });
 })();
