@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Large folders now scan breadth-first and load file contents lazily when more than 400 shareable files are found, avoiding the 10,000-entry limit while keeping `.gitignore`, `possible secret`, and **Changed** checks intact.
 - Shortened the extension description to fit Chrome's 132-character limit and added a regression check.
 - Added `npm run package` to build a ZIP from the latest commit. CI checks the extracted extension with the same tests as the source.
 - Fixed: **Apply latest reply** couldn't find the AI reply on ChatGPT's late-2026 page, which no longer marks messages with `data-message-author-role`. It now also recognises the newer message markers, keeps the older ones, and reads code boxes that store each line separately with their line breaks intact.

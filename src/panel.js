@@ -7,7 +7,9 @@
   const promptFs = globalThis.promptFs, sites = globalThis.promptFsSites;
   const { LIMIT, FILE_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, parse } = promptFs;
   const BACKUP_LIMIT = 20_000_000;
+  const EAGER_FILE_LIMIT = 400, MAX_INDEX_FILES = 3000, MAX_SCAN_DIRS = 3000, MAX_SCAN_ENTRIES = 50000, MAX_DEPTH = 20, SELECT_ALL_HYDRATE_LIMIT = 300;
   let dir = null, busy = false, review = [], inventory = [], baseline = new Map(), history = [];
+  let workspaceMode = 'eager', scanTruncated = false;
   let stagedReply = null, needsReconnect = false, requests = [];
   const h = (tag, attrs = {}, ...kids) => {
     const e = document.createElement(tag);
@@ -148,7 +150,7 @@
     let next;
     try { next = await window.showDirectoryPicker({ mode: 'readwrite' }); }
     catch (e) { if (e.name === 'SecurityError' || /system|blocked/i.test(e.message)) throw Error("Chrome doesn't allow that folder (system folders and some WSL paths are blocked). Pick a folder inside your projects or home folder."); throw e; }
-    dir = next; needsReconnect = false; baseline.clear(); inventory = []; clearReview(); $('files').replaceChildren(); $('source').value = '';
+    dir = next; needsReconnect = false; baseline.clear(); inventory = []; workspaceMode = 'eager'; scanTruncated = false; clearReview(); $('files').replaceChildren(); $('source').value = '';
     $('folder').textContent = 'Linked: ' + dir.name;
     const prefs = await loadPrefs(dir.name);
     $('opt-gitignore').checked = prefs.gitignore ?? true; $('opt-tree').checked = prefs.tree ?? true;
@@ -167,7 +169,7 @@
   action('forget', async () => {
     if (history.length && !confirm('This removes the saved folder access and all undo history and backups from this browser. Download backups first if you may need them. Continue?')) return;
     await promptFs.store.delete('session');
-    dir = null; needsReconnect = false; baseline.clear(); history = []; inventory = []; clearReview();
+    dir = null; needsReconnect = false; baseline.clear(); history = []; inventory = []; workspaceMode = 'eager'; scanTruncated = false; clearReview();
     $('files').replaceChildren(); $('source').value = ''; $('folder-name').textContent = '';
     updateContextLabel(); say('Folder and history forgotten. Link a folder to start again.', 'info');
   });
@@ -203,42 +205,176 @@
     updateUndoLabel(); refreshSteps(); updateChatState();
   }
 
+  async function hydrateFile(f) {
+    if (f.content !== null) return f.content;
+    const file = f.handle ? await f.handle.getFile() : null;
+    let content;
+    if (file) content = await fileText(file, f.path);
+    else {
+      content = await read(f.path);
+      if (content === null) throw Error('File no longer exists: ' + f.path);
+    }
+    f.content = content;
+    f.flag = secret.test(content);
+    f.tokens = estimateTokens(content);
+    if (f.statEl) f.statEl.textContent = formatTokens(f.tokens);
+    if (f.flag && f.summaryEl && !f.secretChipEl) {
+      f.secretChipEl = h('span', { className: 'chip secret', text: 'possible secret', title: 'Looks like it contains a key or password. Review before sharing.' });
+      if (f.statEl && f.summaryEl.insertBefore) f.summaryEl.insertBefore(f.secretChipEl, f.statEl);
+      else f.summaryEl.append(f.secretChipEl);
+    }
+    return content;
+  }
+
   async function scanContext() {
-    await permission(); const nextInventory = [], useGitignore = $('opt-gitignore').checked; let total = 0, count = 0, skipped = 0, ignored = 0;
-    const selected = new Set((restoreSelection ?? inventory.filter(f => f.check?.checked).map(f => f.path)).map(pathKey)); restoreSelection = null;
-    async function walk(handle, prefix = '', depth = 0, rules = []) {
-      if (depth > 20) throw Error('Directory depth limit reached; link a smaller folder.');
-      const entries = [];
-      for await (const pair of handle.entries()) { if (++count > 10000) throw Error('Project exceeds 10,000 entries; link a smaller folder.'); entries.push(pair); }
-      const gitignore = useGitignore && entries.find(([name, entry]) => name === '.gitignore' && entry.kind === 'file');
-      if (gitignore) { try { rules = [...rules, compileIgnore(await (await gitignore[1].getFile()).text(), prefix)]; } catch {} }
-      for (const [name, entry] of entries) {
-        const path = prefix + name;
-        if (excluded.test(name) || sensitive.test(path)) { skipped++; continue; }
-        if (rules.length && isIgnored(path, entry.kind === 'directory', rules)) { ignored++; continue; }
-        if (entry.kind === 'directory') { await walk(entry, path + '/', depth + 1, rules); continue; }
-        if (!extension.test(name)) { skipped++; continue; }
-        const file = await entry.getFile();
-        if (file.size > FILE_LIMIT || total + file.size > LIMIT) { skipped++; continue; }
-        let content; try { content = await fileText(file, path); } catch { skipped++; continue; }
-        total += file.size; nextInventory.push({ path, content, flag: secret.test(content) });
+    await permission();
+    const useGitignore = $('opt-gitignore').checked;
+    let count = 0, skipped = 0, ignored = 0, dirsEnqueued = 1;
+    scanTruncated = false;
+    const selected = new Set((restoreSelection ?? inventory.filter(f => f.check?.checked).map(f => f.path)).map(pathKey));
+    restoreSelection = null;
+
+    // Phase 1: Bounded breadth-first discovery so top-level folders are indexed even in huge workspaces.
+    const discovered = [];
+    const queue = [{ handle: dir, prefix: '', depth: 0, rules: [] }];
+    let head = 0;
+    while (head < queue.length) {
+      const { handle, prefix, depth, rules: parentRules } = queue[head++];
+      let rules = parentRules;
+      const dirFiles = [], dirSubdirs = [];
+      let gitignoreHandle = null;
+      try {
+        for await (const [name, entry] of handle.entries()) {
+          if (++count > MAX_SCAN_ENTRIES) { scanTruncated = true; break; }
+          if (useGitignore && name === '.gitignore' && entry.kind === 'file') {
+            gitignoreHandle = entry;
+            continue;
+          }
+          const relPath = prefix + name;
+          if (excluded.test(name) || sensitive.test(relPath)) { skipped++; continue; }
+          if (entry.kind === 'directory') {
+            dirSubdirs.push({ name, path: relPath, entry });
+          } else {
+            if (!extension.test(name)) { skipped++; continue; }
+            dirFiles.push({ name, path: relPath, entry });
+          }
+        }
+      } catch {
+        continue;
+      }
+      if (gitignoreHandle) {
+        try { rules = [...rules, compileIgnore(await (await gitignoreHandle.getFile()).text(), prefix)]; } catch {}
+      }
+      dirFiles.sort((a, b) => a.name.localeCompare(b.name));
+      dirSubdirs.sort((a, b) => a.name.localeCompare(b.name));
+
+      for (const f of dirFiles) {
+        if (rules.length && isIgnored(f.path, false, rules)) { ignored++; continue; }
+        if (discovered.length >= MAX_INDEX_FILES) { scanTruncated = true; continue; }
+        discovered.push({ path: f.path, handle: f.entry, content: null, flag: null, tokens: null, invalid: false, _secretWarned: false });
+      }
+      for (const d of dirSubdirs) {
+        if (rules.length && isIgnored(d.path, true, rules)) { ignored++; continue; }
+        if (depth + 1 > MAX_DEPTH || dirsEnqueued >= MAX_SCAN_DIRS || scanTruncated || discovered.length >= MAX_INDEX_FILES) {
+          scanTruncated = true;
+          continue;
+        }
+        dirsEnqueued++;
+        queue.push({ handle: d.entry, prefix: d.path + '/', depth: depth + 1, rules });
       }
     }
-    await walk(dir); inventory = nextInventory; $('files').replaceChildren();
-    for (const f of inventory) {
-      const check = h('input', { type: 'checkbox', 'aria-label': 'Share ' + f.path }); check.checked = selected.has(pathKey(f.path)) && !f.flag; f.check = check;
-      check.onclick = event => event.stopPropagation();
-      check.onchange = updateContextLabel;
-      f.tokens = estimateTokens(f.content);
-      f.row = h('details', { className: 'row' }, h('summary', { title: 'Click to preview' }, check, h('span', { className: 'path', text: f.path }),
-        f.flag ? h('span', { className: 'chip secret', text: 'possible secret', title: 'Looks like it contains a key or password. Review before sharing.' }) : null,
-        h('span', { className: 'stat', text: formatTokens(f.tokens), title: 'Estimated tokens' })),
-        h('pre', { className: 'plain', text: f.content }));
-      $('files').append(f.row);
+
+    // Phase 2: Eager hydration for normal repos (<= 400 files), lazy hydration for large workspaces.
+    const nextInventory = [];
+    if (discovered.length <= EAGER_FILE_LIMIT && !scanTruncated) {
+      workspaceMode = 'eager';
+      let total = 0;
+      for (const item of discovered) {
+        try {
+          const file = await item.handle.getFile();
+          if (file.size > FILE_LIMIT || total + file.size > LIMIT) { skipped++; continue; }
+          const content = await fileText(file, item.path);
+          total += file.size;
+          item.content = content;
+          item.flag = secret.test(content);
+          item.tokens = estimateTokens(content);
+          nextInventory.push(item);
+        } catch {
+          skipped++;
+        }
+      }
+    } else {
+      workspaceMode = 'lazy';
+      for (const item of discovered) {
+        if (selected.has(pathKey(item.path))) {
+          try { await hydrateFile(item); } catch { item.invalid = true; }
+        }
+        nextInventory.push(item);
+      }
     }
+
+    inventory = nextInventory; $('files').replaceChildren();
+    const frag = document.createDocumentFragment ? document.createDocumentFragment() : null;
+    const container = frag || $('files');
+    for (const f of inventory) {
+      const check = h('input', { type: 'checkbox', 'aria-label': 'Share ' + f.path });
+      check.checked = selected.has(pathKey(f.path)) && !f.flag && !f.invalid;
+      check.disabled = !!f.invalid;
+      f.check = check;
+      check.onclick = event => event.stopPropagation();
+      check.onchange = async () => {
+        if (check.checked && f.content === null) {
+          try {
+            await hydrateFile(f);
+            if (f.flag && !f._secretWarned) {
+              f._secretWarned = true;
+              check.checked = false;
+              say(`Possible secret in ${f.path}. Click again if you are sure you want to share it.`, 'warn');
+            }
+          } catch (e) {
+            f.invalid = true;
+            check.checked = false;
+            check.disabled = true;
+            say(e.message, 'warn');
+          }
+        }
+        updateContextLabel();
+      };
+      f.statEl = h('span', { className: 'stat', text: f.tokens != null ? formatTokens(f.tokens) : 'lazy', title: f.tokens != null ? 'Estimated tokens' : 'Click to inspect or tick to load' });
+      f.secretChipEl = f.flag ? h('span', { className: 'chip secret', text: 'possible secret', title: 'Looks like it contains a key or password. Review before sharing.' }) : null;
+      f.summaryEl = h('summary', { title: 'Click to preview' }, check, h('span', { className: 'path', text: f.path }), f.secretChipEl, f.statEl);
+      f.row = h('details', { className: 'row' }, f.summaryEl);
+      f.row.ontoggle = async () => {
+        if (f.row.open) {
+          if (!f._pre) {
+            f._pre = h('pre', { className: 'plain', text: f.content !== null ? f.content : 'Loading…' });
+            f.row.append(f._pre);
+          }
+          if (f.content === null) {
+            try {
+              await hydrateFile(f);
+              f._pre.textContent = f.content;
+            } catch (e) {
+              f.invalid = true;
+              f.check.checked = false;
+              f.check.disabled = true;
+              f._pre.textContent = e.message;
+            }
+          }
+        } else if (workspaceMode === 'lazy' && f._pre) {
+          f._pre.remove();
+          f._pre = null;
+        }
+      };
+      container.append(f.row);
+    }
+    if (frag) $('files').append(frag);
     applyFilter(); updateContextLabel();
-    const notes = [skipped && `${skipped} skipped`, ignored && `${ignored} in .gitignore`].filter(Boolean).join(', ');
-    say(`${inventory.length} files found${notes ? ` (${notes})` : ''}. Tick the ones to share.${inventory.some(f => f.flag) ? ' Possible secrets start unticked.' : ''}`);
+    const notes = [skipped && `${skipped} skipped`, ignored && `${ignored} in .gitignore`, scanTruncated && 'large workspace: lazy mode'].filter(Boolean).join(', ');
+    const extra = scanTruncated
+      ? ' Use Filter to narrow files, or let the AI ask with READ_FILE:.'
+      : (inventory.some(f => f.flag) ? ' Possible secrets start unticked.' : '');
+    say(`${inventory.length} files found${notes ? ` (${notes})` : ''}. Tick the ones to share.${extra}`);
   }
   function updateContextLabel() {
     const n = inventory.filter(f => f.check?.checked).length;
@@ -250,13 +386,31 @@
     for (const f of inventory) if (f.row) f.row.hidden = !!q && !f.path.toLowerCase().includes(q);
   }
   $('filter').oninput = applyFilter;
-  $('select-all').onclick = () => { for (const f of inventory) if (!f.row?.hidden && !f.flag) f.check.checked = true; updateContextLabel(); };
+  action('select-all', async () => {
+    const visible = inventory.filter(f => !f.row?.hidden && !f.invalid && !f.check?.disabled);
+    const unhydrated = visible.filter(f => f.content === null);
+    if (unhydrated.length > SELECT_ALL_HYDRATE_LIMIT) {
+      say(`Too many uninspected files (${unhydrated.length}) to Select All safely. Narrow the list with Filter first.`, 'warn');
+      return;
+    }
+    for (const f of unhydrated) {
+      try { await hydrateFile(f); } catch { f.invalid = true; f.check.disabled = true; }
+    }
+    for (const f of visible) if (!f.invalid && !f.flag) f.check.checked = true;
+    updateContextLabel();
+  });
   $('select-none').onclick = () => { for (const f of inventory) if (!f.row?.hidden) f.check.checked = false; updateContextLabel(); };
   action('scan', scanContext);
   action('changed', async () => {
     if (!baseline.size) throw Error('Send files first. Changed then ticks the files you have edited since that send.');
     await scanContext();
-    const edited = inventory.filter(f => baseline.has(pathKey(f.path)) && baseline.get(pathKey(f.path)) !== f.content);
+    const edited = [];
+    for (const f of inventory) {
+      const key = pathKey(f.path);
+      if (!baseline.has(key)) continue;
+      if (f.content === null) { try { await hydrateFile(f); } catch { continue; } }
+      if (baseline.get(key) !== f.content) edited.push(f);
+    }
     for (const f of inventory) f.check.checked = edited.includes(f) && !f.flag;
     updateContextLabel();
     say(edited.length ? `Ticked ${edited.length} file${edited.length === 1 ? '' : 's'} edited since your last send.` : 'No shared files have changed since your last send.', edited.length ? 'ok' : 'info');

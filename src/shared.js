@@ -4,7 +4,7 @@
 (() => {
   const promptFs = globalThis.promptFs = globalThis.promptFs || {};
   const LIMIT = 2_000_000, FILE_LIMIT = 200_000;
-  const excluded = /^(node_modules|\.git|dist|build|\.next|\.vscode|coverage|vendor|\.prompt-fs-backups)$/i;
+  const excluded = /^(node_modules|\.git|dist|build|\.next|\.vscode|coverage|vendor|\.prompt-fs-backups|\.venv|venv|__pycache__|target)$/i;
   const sensitive = /(^|\/)(\.env(?:\..*)?|.*\.(pem|key|p12|pfx)|credentials(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|package-lock\.json|yarn\.lock)$/i;
   const secret = /-----BEGIN .*PRIVATE KEY-----|(?:api[_-]?key|secret|password|access[_-]?token)["']?\s*[=:]\s*["']?[^\s"']{12,}|\b(?:ghp_|sk_live_|sk-|AKIA)[A-Za-z0-9_-]{12,}/i;
   const extension = /\.(html|css|scss|js|mjs|cjs|jsx|ts|tsx|json|py|md|txt|yaml|yml|toml|rs|go|java|vue|svelte|sql)$/i;

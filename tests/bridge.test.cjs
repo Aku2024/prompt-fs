@@ -599,6 +599,48 @@ test('rollback preserves external edits made while another write failed', async 
   await h.click('export'); assert.ok((await h.blobs.at(-1).text()).includes('a-before'));
 });
 
+test('large multi-project workspace uses BFS lazy mode without crashing and still protects secrets', async () => {
+  const files = {
+    'projA/index.js': 'export const a = 1;\n',
+    'projB/secret_cfg.js': 'const api_key = "sk-live-secret1234567890";\n',
+    '.venv/lib.py': 'ignored = True\n'
+  };
+  for (let i = 0; i < 420; i++) files[`projA/sub/f_${String(i).padStart(3, '0')}.js`] = `export const n = ${i};\n`;
+  const dir = new Directory('workspace', files);
+  const h = harness();
+  await h.link(dir);
+
+  assert.match(h.get('context-summary').textContent, /0 of 422/);
+  const rows = h.get('files').children;
+  const projBRow = rows.find(r => r.textContent.includes('projB/secret_cfg.js'));
+  assert.ok(projBRow, 'BFS should discover sibling top-level folder projB');
+  assert.ok(projBRow.textContent.includes('lazy'), 'Large workspace should start in lazy mode');
+  assert.equal(projBRow.children.length, 1, 'Lazy row should not render <pre> until opened');
+
+  // Unfiltered Select All (>300 unhydrated files) refuses safely
+  await h.click('select-all');
+  assert.match(h.status(), /too many uninspected/i);
+
+  // Ticking an unhydrated secret file hydrates it, warns, and keeps it unticked on first click
+  const projBCheck = projBRow.children[0].children[0];
+  projBCheck.checked = true;
+  await projBCheck.onchange();
+  assert.equal(projBCheck.checked, false);
+  assert.match(h.status(), /possible secret/i);
+
+  // Filter to a small subset, Select All, send, then verify Changed detection
+  h.get('filter').value = 'projA/index.js';
+  h.get('filter').oninput();
+  await h.click('select-all');
+  await h.click('copy');
+  dir.shared.files.set('projA/index.js', 'export const a = 2;\n');
+  h.get('filter').value = '';
+  h.get('filter').oninput();
+  await h.click('changed');
+  const projARow = h.get('files').children.find(r => r.textContent.includes('projA/index.js'));
+  assert.equal(projARow.children[0].children[0].checked, true);
+});
+
 (async () => {
   let failed = 0;
   for (const { name, fn } of tests) {
