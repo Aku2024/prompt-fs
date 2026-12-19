@@ -93,6 +93,8 @@
       lastGenProgressAt: 0,
       genStallRecoveries: 0,
       tabReloadRetries: 0,
+      tabErrorRetries: 0,
+      waitingForTabAccess: false,
       quotaWaitUntil: 0,
       stagedData: null,
       requestsData: null,
@@ -1433,7 +1435,17 @@
   async function ensureAgent(tab) {
     if (!tab?.id) throw Error('Open your AI chat in this window first.');
     if (tab.url && !sites.isSupported(tab.url)) throw Error('This tab is not a supported AI chat. Switch to ChatGPT, Claude, Gemini, AI Studio or another supported chat.');
-    try { const pong = await chrome.tabs.sendMessage(tab.id, { to: 'prompt-fs-agent', type: 'ping' }); if (pong?.ok) return; } catch {}
+    let pingTimer = null;
+    try {
+      const pingPromise = chrome.tabs.sendMessage(tab.id, { to: 'prompt-fs-agent', type: 'ping' });
+      const pong = await Promise.race([
+        pingPromise,
+        new Promise((_, rej) => { pingTimer = setTimeout(() => rej(Error('ping timeout')), 5000); })
+      ]);
+      if (pong?.ok) return;
+    } catch {} finally {
+      if (pingTimer != null) clearTimeout(pingTimer);
+    }
     try { await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: [...sites.agentFiles] }); }
     catch (e) { throw /permission|cannot access|must request/i.test(e.message) ? noAccess() : e; }
   }
@@ -1509,21 +1521,36 @@
     // Must be called straight from the click so Chrome shows its permission prompt.
     const granted = await chrome.permissions.request({ origins: sites.origins() }).catch(() => false);
     say(granted ? 'prompt-fs can now reach supported AI chat tabs, including after reloads.' : 'Access not granted. You can still click the prompt-fs icon on your chat tab each time.', granted ? 'ok' : 'info');
+    if (granted) {
+      for (const s of sessions.values()) {
+        if (isActiveState(s.state) && s.waitingForTabAccess && !s.inFlight) scheduleAutoPoll(s, s.runId, 50);
+      }
+    }
     updateChatState();
   };
   if (globalThis.chrome?.windows?.getCurrent) {
     chrome.windows.getCurrent().then(w => { myWindowId = w?.id ?? null; }).catch(() => {});
   }
+  let tabActivateSeq = 0;
   if (globalThis.chrome?.tabs?.onActivated) {
     chrome.tabs.onActivated.addListener(info => {
       if (pinnedTab) return;
       if (myWindowId != null && info?.windowId != null && info.windowId !== myWindowId) return;
+      const seq = ++tabActivateSeq;
       updateChatState();
       if (info?.tabId == null) return;
       // Only follow tabs that are a running session or a supported chat. Switching to an
       // unrelated tab must not re-point the panel (that unchecked Auto and lost the session).
-      if (sessions.has(info.tabId)) { syncPanelToTab(info.tabId); return; }
+      const existing = sessions.get(info.tabId);
+      if (existing) {
+        syncPanelToTab(info.tabId);
+        if (isActiveState(existing.state) && !existing.inFlight) {
+          scheduleAutoPoll(existing, existing.runId, 50);
+        }
+        return;
+      }
       chrome.tabs.get(info.tabId).then(t => {
+        if (seq !== tabActivateSeq) return;
         if (t?.url && sites.isSupported(t.url)) syncPanelToTab(info.tabId);
       }).catch(() => {});
       void loadSavedHandoff(dir?.name || undefined);
@@ -1531,7 +1558,7 @@
     chrome.tabs.onUpdated.addListener((id, change) => {
       if (change.url || change.status === 'complete') updateChatState();
       const s = sessions.get(id);
-      if (s && (s.state === 'polling' || s.state === 'awaiting_wrap_up' || s.state === 'retry_countdown')) {
+      if (s && isActiveState(s.state)) {
         if (change.url && !sites.isSupported(change.url)) {
           stopSession(id, 'paused', 'Auto-serve stopped: pinned chat tab left supported AI chat.', 'warn', { attention: 'paused' });
         } else if (change.status === 'complete' && !change.url) {
@@ -1567,7 +1594,7 @@
       if (document.hidden) return;
       void loadSavedHandoff(dir?.name || undefined);
       for (const s of sessions.values()) {
-        if ((s.state === 'polling' || s.state === 'awaiting_wrap_up' || s.state === 'retry_countdown') && !s.inFlight) {
+        if (isActiveState(s.state) && !s.inFlight) {
           scheduleAutoPoll(s, s.runId, 50);
         }
       }
@@ -3028,6 +3055,8 @@
   quickUndoBtn.onclick = () => $('undo').click();
   const SETTLE_POLLS = 2; // require 2 extra consecutive unchanged polls (~3s) before concluding a reply is finished
   const EMPTY_TURN_GRACE_MS = 15000; // wait before pausing/recovering on synthesized empty_turn / missing_reply (AI Studio Thinking→code gap)
+  const EMPTY_TURN_HIDDEN_GRACE_MS = 60000; // background tabs throttle paint/Angular ticks, so give hidden tabs longer before empty_turn pauses
+  const MAX_TRANSIENT_TAB_RETRIES = 3; // retry transient background RPC/timeout hiccups before reloading or pausing
   const isActiveState = st => st === 'polling' || st === 'awaiting_wrap_up' || st === 'retry_countdown' || st === 'quota_wait';
   function resetPendingDone(s) {
     if (!s) return;
@@ -3666,6 +3695,9 @@
         ...(draftCandidate ? { draftCandidate } : {})
       });
       if (stale()) return;
+      session.tabErrorRetries = 0;
+      session.waitingForTabAccess = false;
+      if (stale()) return;
       if (busy) { scheduleAutoPoll(session, runId); return; }
 
       const tokenUsage = st.tokenUsage || { used: 0, limit: DEFAULT_TOKEN_LIMIT, source: 'estimated' };
@@ -3748,17 +3780,20 @@
         if (isSoftEmptyErr) {
           const emptyKey = `${errSource}:${st.replyId ?? ''}`;
           const nowMs = Date.now();
+          const emptyGraceMs = st.tabHidden === true ? EMPTY_TURN_HIDDEN_GRACE_MS : EMPTY_TURN_GRACE_MS;
           if (session.pendingEmptyKey !== emptyKey || !session.pendingEmptySince) {
             session.pendingEmptyKey = emptyKey;
             session.pendingEmptySince = nowMs;
-            diagLog.info('auto.empty_wait', { tabId, source: errSource, replyId: st.replyId ?? null, graceMs: EMPTY_TURN_GRACE_MS });
+            diagLog.info('auto.empty_wait', { tabId, source: errSource, replyId: st.replyId ?? null, graceMs: emptyGraceMs, tabHidden: Boolean(st.tabHidden) });
           }
           const waitedMs = nowMs - session.pendingEmptySince;
-          if (waitedMs < EMPTY_TURN_GRACE_MS && !session.retryAt) {
-            const remSec = Math.ceil((EMPTY_TURN_GRACE_MS - waitedMs) / 1000);
-            session.phase = `Waiting for reply body… (${remSec}s)`;
+          if (waitedMs < emptyGraceMs && !session.retryAt) {
+            const remSec = Math.ceil((emptyGraceMs - waitedMs) / 1000);
+            session.phase = st.tabHidden === true
+              ? `Waiting for background tab reply… (${remSec}s)`
+              : `Waiting for reply body… (${remSec}s)`;
             if (isViewing(tabId)) updateAutoMeta();
-            scheduleAutoPoll(session, runId, Math.min(1000, EMPTY_TURN_GRACE_MS - waitedMs));
+            scheduleAutoPoll(session, runId, Math.min(1000, emptyGraceMs - waitedMs));
             return;
           }
         } else {
@@ -4963,7 +4998,33 @@
     } catch (e) {
       if (stale()) return;
       const isGoneOrUnsupported = Boolean(e.tabGone) || /not a supported AI chat|was closed/i.test(e.message || '');
-      if (!isGoneOrUnsupported && (e.recoverableTabError || e.access || /did not answer|can't reach this tab/i.test(e.message || ''))) {
+      const isAccessLoss = !isGoneOrUnsupported && (Boolean(e.access) || /can't reach this tab/i.test(e.message || ''));
+      if (isAccessLoss) {
+        session.tabErrorRetries += 1;
+        const firstAccessLoss = !session.waitingForTabAccess;
+        session.waitingForTabAccess = true;
+        session.phase = 'Waiting for tab access (focus tab or click Allow)…';
+        const delayMs = Math.min(15_000, 2000 * session.tabErrorRetries);
+        if (firstAccessLoss) {
+          diagLog.warn('auto.tab_wait', { tabId, attempt: session.tabErrorRetries, error: e.message || String(e) });
+          notifyView(tabId, 'Tab access lost in background — keeping Auto-serve armed. Focus this tab or click "Allow on AI chats" above to resume.', 'warn', 'retrying');
+          updateChatState();
+        }
+        if (isViewing(tabId)) updateAutoMeta();
+        scheduleAutoPoll(session, runId, delayMs);
+        return;
+      }
+      const isTransientTabErr = !isGoneOrUnsupported && (Boolean(e.recoverableTabError) || /did not answer/i.test(e.message || ''));
+      if (isTransientTabErr) {
+        if (session.tabErrorRetries < MAX_TRANSIENT_TAB_RETRIES) {
+          session.tabErrorRetries += 1;
+          const delayMs = Math.min(10_000, 2000 * session.tabErrorRetries);
+          session.phase = `Tab busy — retrying (${session.tabErrorRetries}/${MAX_TRANSIENT_TAB_RETRIES})…`;
+          diagLog.warn('auto.tab_retry', { tabId, attempt: session.tabErrorRetries, max: MAX_TRANSIENT_TAB_RETRIES, rpcTimeout: Boolean(e.rpcTimeout), error: e.message || String(e) });
+          if (isViewing(tabId)) updateAutoMeta();
+          scheduleAutoPoll(session, runId, delayMs);
+          return;
+        }
         if (await recoverCrashedTab(session, runId, e.rpcTimeout ? 'rpc_timeout' : 'tab_unreachable')) return;
       }
       const tone = isGoneOrUnsupported ? 'warn' : 'error';
@@ -5016,6 +5077,8 @@
     s.justStarted = s.serveFiles;
     s.attention = null;
     s.requestsData = null;
+    s.tabErrorRetries = 0;
+    s.waitingForTabAccess = false;
     diagLog.info('auto.start', { tabId: tab.id, host: s.tabHost, serveFiles: s.serveFiles, recoverErrors: s.recoverErrors, preserveCounters });
     if (!pinnedTab || tab.id === pinnedTab) viewedTabId = tab.id;
     chrome.tabs?.update?.(tab.id, { autoDiscardable: false })?.catch?.(() => {});

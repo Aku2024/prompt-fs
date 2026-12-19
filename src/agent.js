@@ -205,6 +205,8 @@
         (document.querySelectorAll?.('ms-chat-turn')?.length || 0) > prevTurns;
       if (started()) return { ok: true, sent: true };
       let triedFallback = false;
+      let fallbackAt = 0;
+      const maxWaitMs = document?.hidden === true ? 5000 : 1200;
       const verified = await new Promise(resolve => {
         const start = Date.now();
         let done = false;
@@ -220,10 +222,13 @@
           const elapsed = Date.now() - start;
           if (!triedFallback && elapsed >= 600) {
             triedFallback = true;
+            fallbackAt = Date.now();
             sendCtrlEnter();
             if (started()) return finish(true);
+            return;
           }
-          if (elapsed >= 1200) finish(false);
+          if (triedFallback && elapsed >= maxWaitMs && (Date.now() - fallbackAt) >= 600) finish(false);
+          else if (!triedFallback && elapsed >= maxWaitMs) finish(false);
         };
         const observer = new MutationObserver(check);
         try { observer.observe(document.body || document.documentElement, { subtree: true, childList: true, attributes: true }); } catch {}
@@ -235,7 +240,7 @@
     }
     const beforeDraft = readBoxText(target);
     if (sendCtrlEnter()) return { ok: true, sent: true };
-    await new Promise(resolve => setTimeout(resolve, 30));
+    await new Promise(resolve => setTimeout(resolve, document?.hidden === true ? 250 : 30));
     const afterDraft = readBoxText(target);
     if (!afterDraft.trim() || afterDraft !== beforeDraft || isGenerating(document)) {
       return { ok: true, sent: true };
@@ -644,7 +649,8 @@
         tokenUsage,
         draftNonEmpty,
         draftText,
-        draftMatches
+        draftMatches,
+        tabHidden: Boolean(typeof document !== 'undefined' && document?.hidden === true)
       };
     }
     if (!replyIds.has(scope)) replyIds.set(scope, nextReplyId++);
@@ -686,7 +692,8 @@
       tokenUsage,
       draftNonEmpty,
       draftText,
-      draftMatches
+      draftMatches,
+      tabHidden: Boolean(typeof document !== 'undefined' && document?.hidden === true)
     };
   }
 
