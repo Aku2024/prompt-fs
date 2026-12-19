@@ -3335,6 +3335,9 @@ test('Auto-serve stays armed across background tab access loss, transient RPC er
   assert.ok(wake, 'returning to active session tab should wake throttled poll immediately');
   wake.fn();
   await tick(h);
+  // First post-generation poll settles requests; second poll sends READ_FILE.
+  await h.context.promptFs.autoStep(10);
+  await tick(h);
   assert.equal(fills.length, 1, 'pending READ_FILE should be served once tab access returns');
   assert.match(fills[0].prompt, /FILE: a\.js/);
   assert.equal(h.get('auto-toggle').checked, true);

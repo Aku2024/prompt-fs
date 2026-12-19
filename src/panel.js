@@ -5016,6 +5016,9 @@
       }
       const isTransientTabErr = !isGoneOrUnsupported && (Boolean(e.recoverableTabError) || /did not answer/i.test(e.message || ''));
       if (isTransientTabErr) {
+        if (session.recoverErrors && gset.tabAutoReload) {
+          if (await recoverCrashedTab(session, runId, e.rpcTimeout ? 'rpc_timeout' : 'tab_unreachable')) return;
+        }
         if (session.tabErrorRetries < MAX_TRANSIENT_TAB_RETRIES) {
           session.tabErrorRetries += 1;
           const delayMs = Math.min(10_000, 2000 * session.tabErrorRetries);
@@ -5025,7 +5028,6 @@
           scheduleAutoPoll(session, runId, delayMs);
           return;
         }
-        if (await recoverCrashedTab(session, runId, e.rpcTimeout ? 'rpc_timeout' : 'tab_unreachable')) return;
       }
       const tone = isGoneOrUnsupported ? 'warn' : 'error';
       stopSession(tabId, 'paused', (isGoneOrUnsupported ? 'Auto-serve stopped: ' : 'Auto-serve paused: ') + e.message, tone, { attention: 'paused', keepColab: false });
