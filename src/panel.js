@@ -124,7 +124,7 @@
   const getColabIdleMin = () => Number($('colab-idle-min')?.value) || gset.colabIdleMin;
   const loadPrefs = async folder => { try { const key = 'folder:' + folder; return (await store?.get(key))?.[key] || {}; } catch { return {}; } };
   const savePrefs = folder => { if (!store || !folder) return; const selected = inventory.filter(f => f.check?.checked).map(f => f.path);
-    store.set({ ['folder:' + folder]: { selected, gitignore: $('opt-gitignore').checked, tree: $('opt-tree').checked, pxpipe: $('opt-pxpipe').checked, pxpipeModel: $('pxpipe-model')?.value?.trim() || '', exec: $('opt-exec').checked, execAuto: $('opt-exec-auto')?.checked ?? false, autoApply: $('opt-auto-apply')?.checked ?? false, rag: $('opt-rag').checked, execAutoSend: $('exec-auto-send')?.checked ?? false, colab: $('opt-colab')?.checked ?? false, colabMaxProfile: $('colab-max-profile')?.value || 't4', colabIdleMin: getColabIdleMin(), colabDailyCap: Number($('colab-daily-cap')?.value) || 15, colabSessionCap: Number($('colab-session-cap')?.value) || 5 } }).catch(() => {}); };
+    store.set({ ['folder:' + folder]: { selected, gitignore: $('opt-gitignore').checked, tree: $('opt-tree').checked, pxpipe: $('opt-pxpipe').checked, pxpipeModel: $('pxpipe-model')?.value?.trim() || '', exec: $('opt-exec').checked, execAuto: $('opt-exec-auto')?.checked ?? false, autoApply: $('opt-auto-apply')?.checked ?? false, rag: $('opt-rag').checked, execAutoSend: $('exec-auto-send')?.checked ?? false, autoSendSecrets: $('opt-auto-send-secrets')?.checked ?? false, colab: $('opt-colab')?.checked ?? false, colabMaxProfile: $('colab-max-profile')?.value || 't4', colabIdleMin: getColabIdleMin(), colabDailyCap: Number($('colab-daily-cap')?.value) || 15, colabSessionCap: Number($('colab-session-cap')?.value) || 5 } }).catch(() => {}); };
   let restoreSelection = null;
   const step = (id, n, label, hint) => h('button', { id, className: 'step' },
     h('span', { className: 'num', 'aria-hidden': 'true' }, h('span', { text: String(n) })),
@@ -375,7 +375,7 @@
       h('button', { id: 'settings-back', className: 'small', text: '← Back' }),
       h('h2', { text: 'Settings' }),
       settingsSavedEl),
-    h('p', { className: 'set-note', text: 'Changes save instantly. Safety guards (destructive-command guard, secret scan, Colab remote guard, protected paths) stay on and cannot be changed here.' }),
+    h('p', { className: 'set-note', text: 'Changes save instantly. Hard safety guards (destructive-command guard, Colab remote guard, protected/sensitive paths like .env & keys) stay on and cannot be disabled here; possible-secret warning chips always remain visible.' }),
     group('Colab: getting a GPU',
       h('p', { className: 'set-note', text: 'L4/A100 GPUs are often busy and a request can fail several times. The extension keeps retrying and only tells the chat after all tries fail, so the run never gives up early.' }),
       settingRow('colabMinAttempts', 'Tries before giving up', 'tries', 'Always attempt at least this many times before reporting failure.'),
@@ -416,7 +416,11 @@
       settingRow('quotaAutoWaitReset', 'Wait & resume when quota resets', '', 'If all fallback models hit daily quota and a reset duration is shown, hold in quota_wait and auto-resume after reset.'),
       settingRow('maxErrorRetries', 'Max error retries', 'times'),
       settingRow('maxAutoRounds', 'Max auto-serve rounds', 'rounds'),
-      settingRow('maxAutoApplyFailures', 'Pause after failed edit turns', 'turns')),
+      settingRow('maxAutoApplyFailures', 'Pause after failed edit turns', 'turns'),
+      h('label', { className: 'set-row', title: 'Risky: lets Auto-serve send files and command outputs matching the possible-secret heuristic without pausing (useful for repos with regex rules or test fixtures). Sensitive files (.env, *.pem, *.key, id_rsa, credentials.*, secrets.*) stay ALWAYS blocked, and warning chips remain visible.' },
+        h('span', { className: 'set-label', text: 'Auto-send "possible secret" matches (this folder)' }),
+        h('input', { id: 'opt-auto-send-secrets', type: 'checkbox', 'aria-label': 'Auto-send possible secret matches for this folder' }),
+        h('span', { className: 'set-unit', text: 'folder' }))),
     h('div', { className: 'actions' }, h('button', { id: 'settings-reset', className: 'small', text: 'Reset settings to defaults' })),
     advancedEl);
   document.body.append(
@@ -591,6 +595,7 @@
     $('folder').textContent = 'Linked: ' + dir.name;
     const prefs = await loadPrefs(dir.name);
     $('opt-gitignore').checked = prefs.gitignore ?? true; $('opt-tree').checked = prefs.tree ?? true; $('opt-pxpipe').checked = prefs.pxpipe ?? false; $('opt-exec').checked = prefs.exec ?? false; $('opt-exec-auto').checked = prefs.execAuto ?? false; $('opt-auto-apply').checked = prefs.autoApply ?? false; $('opt-rag').checked = prefs.rag ?? false;
+    if ($('opt-auto-send-secrets')) $('opt-auto-send-secrets').checked = prefs.autoSendSecrets ?? false;
     $('pxpipe-model').value = prefs.pxpipeModel || '';
     $('opt-colab').checked = prefs.colab ?? false;
     $('colab-max-profile').value = prefs.colabMaxProfile || gset.colabMaxProfile;
@@ -638,6 +643,7 @@
     invalidateColabStatus();
     $('exec-root').value = ''; clearExecRequests();
     gitAutoState = null; renderGitAutoBar();
+    if ($('opt-auto-send-secrets')) $('opt-auto-send-secrets').checked = false;
     savedSectorHandoff = null; updateResumeSectorBtn();
     handoffTabId = null; $('handoff-pane').hidden = true; $('handoff-prompt').value = ''; $('handoff-target-url').value = '';
     $('files').replaceChildren(); $('source').value = ''; $('folder-name').textContent = '';
@@ -906,6 +912,7 @@
         dir = saved.dir;
         const prefs = await loadPrefs(dir.name);
         $('opt-gitignore').checked = prefs.gitignore ?? true; $('opt-tree').checked = prefs.tree ?? true; $('opt-pxpipe').checked = prefs.pxpipe ?? false; $('opt-exec').checked = prefs.exec ?? false; $('opt-exec-auto').checked = prefs.execAuto ?? false; $('opt-auto-apply').checked = prefs.autoApply ?? false; $('opt-rag').checked = prefs.rag ?? false;
+        if ($('opt-auto-send-secrets')) $('opt-auto-send-secrets').checked = prefs.autoSendSecrets ?? false;
         $('opt-colab').checked = prefs.colab ?? false;
         $('colab-max-profile').value = prefs.colabMaxProfile || gset.colabMaxProfile;
         $('colab-idle-min').value = String(prefs.colabIdleMin || gset.colabIdleMin);
@@ -1226,6 +1233,7 @@
   $('opt-rag').onchange = () => { if (dir) savePrefs(dir.name); checkRagHealth(); };
   $('opt-auto-rollover').onchange = () => updateSetting('autoRollover', $('opt-auto-rollover').checked);
   $('exec-auto-send').onchange = () => { if (dir) savePrefs(dir.name); };
+  if ($('opt-auto-send-secrets')) $('opt-auto-send-secrets').onchange = () => { if (dir) savePrefs(dir.name); };
   $('opt-colab').onchange = () => {
     if (dir) savePrefs(dir.name);
     invalidateColabStatus();
@@ -4094,9 +4102,11 @@
           let mixedFoundRags = [];
           let contextPrompt = '';
           if (hasOtherReqs) {
+            const allowPossibleSecrets = Boolean($('opt-auto-send-secrets')?.checked);
             mixedClassified = await classifyRequests(reqs, dirReqs, ragReqs);
             if (stale()) return;
-            if (mixedClassified.some(r => r.state === 'secret')) {
+            const mixedSecretRows = mixedClassified.filter(r => r.state === 'secret');
+            if (mixedSecretRows.length && !allowPossibleSecrets) {
               session.requestsData = { asked: reqs, classified: mixedClassified, askedDirs: dirReqs, askedRags: ragReqs };
               session.execData = { items: evaluatedExec };
               if (isViewing(tabId)) {
@@ -4108,7 +4118,10 @@
               stopSession(tabId, 'paused', 'Auto-serve paused: requested file may contain a secret. Review and send manually below.', 'warn', { attention: 'paused' });
               return;
             }
-            mixedFoundFiles = mixedClassified.filter(r => r.kind === 'file' && r.state === 'found').map(r => ({
+            if (mixedSecretRows.length) {
+              diagLog.warn('auto.secret_override_sent', { tabId, count: mixedSecretRows.length, files: mixedSecretRows.map(r => r.path) });
+            }
+            mixedFoundFiles = mixedClassified.filter(r => r.kind === 'file' && (r.state === 'found' || (allowPossibleSecrets && r.state === 'secret'))).map(r => ({
               path: r.startLine ? `${r.path}:${r.startLine}-${r.endLine}` : r.path,
               filePath: r.path,
               fullContent: r.fullContent,
@@ -4390,11 +4403,16 @@
             const execPrompt = results.length > 0 ? formatPanelExecBatch(results) : '';
             const combined = [execApplyRes?.feedbackPrompt, contextPrompt, execPrompt, deferredPrompt].filter(Boolean).join('\n\n');
             const outbound = withColabGuidance(combined, results);
+            const allowPossibleSecrets = Boolean($('opt-auto-send-secrets')?.checked);
             const hasSecret = secret.test(outbound);
+            const holdForSecretMatch = hasSecret && !allowPossibleSecrets;
+            if (hasSecret && allowPossibleSecrets) {
+              diagLog.warn('auto.secret_override_sent', { tabId, source: 'exec_output' });
+            }
             const tooBig = bytes(outbound) > LIMIT;
             const thresholdTokens = getThresholdTokens();
             const projectedTokens = tokenUsage.used + estimateTokens(outbound);
-            if (!hasSecret && !tooBig && projectedTokens >= thresholdTokens) {
+            if (!holdForSecretMatch && !tooBig && projectedTokens >= thresholdTokens) {
               session.deferredRequests = [...reqs, ...dirReqs.map(d => 'LIST_DIR: ' + d), ...ragReqs.map(q => 'RAG_SEARCH: ' + q)];
               const savedBatch = { contextPrompt, deferredPrompt, combined, hasSecret, resultCount: results.length };
               session.execData = { items: evaluatedExec, batch: savedBatch };
@@ -4435,7 +4453,7 @@
               }
             }
             let fillRes;
-            if (!hasSecret && !tooBig) {
+            if (!holdForSecretMatch && !tooBig) {
               fillRes = await agentOnTab(tabId, 'fill', { prompt: outbound, autoSend: true, rejectNonEmptyDraft: true, appendTaskMarker: false });
               if (stale()) return;
               if (fillRes?.ok && !fillRes?.sendFailed && !fillRes?.draftBlocked) {
@@ -4525,7 +4543,7 @@
             }
             if (stale()) return;
             session.handledReplies.add(fingerprint);
-            pauseAfterAutoFill(tabId, fillRes, hasSecret
+            pauseAfterAutoFill(tabId, fillRes, holdForSecretMatch
               ? 'Auto-run paused: possible secret found in command output. Review before sending.'
               : tooBig
               ? 'Auto-run paused: combined command output exceeds 2 MB.'
@@ -4778,12 +4796,17 @@
       }
       resetPendingReq(session);
 
-      if (classified.some(r => r.state === 'secret')) {
+      const allowPossibleSecrets = Boolean($('opt-auto-send-secrets')?.checked);
+      const secretRows = classified.filter(r => r.state === 'secret');
+      if (secretRows.length && !allowPossibleSecrets) {
         session.requestsData = { asked: reqs, classified, askedDirs: dirReqs, askedRags: ragReqs };
         if (isViewing(tabId)) await showRequests(reqs, classified, dirReqs, tabId, ragReqs);
         if (stale()) return;
         stopSession(tabId, 'paused', 'Auto-serve paused: requested file may contain a secret. Review and send manually below.', 'warn', { attention: 'paused' });
         return;
+      }
+      if (secretRows.length) {
+        diagLog.warn('auto.secret_override_sent', { tabId, count: secretRows.length, files: secretRows.map(r => r.path) });
       }
       if (st.draftNonEmpty) {
         session.requestsData = { asked: reqs, classified, askedDirs: dirReqs, askedRags: ragReqs };
@@ -4793,7 +4816,7 @@
         return;
       }
 
-      const foundFiles = classified.filter(r => r.kind === 'file' && r.state === 'found').map(r => ({
+      const foundFiles = classified.filter(r => r.kind === 'file' && (r.state === 'found' || (allowPossibleSecrets && r.state === 'secret'))).map(r => ({
         path: r.startLine ? `${r.path}:${r.startLine}-${r.endLine}` : r.path,
         filePath: r.path,
         fullContent: r.fullContent,
@@ -4932,9 +4955,10 @@
         foundDirs.length && `${foundDirs.length} folder${foundDirs.length === 1 ? '' : 's'}`,
         foundRags.length && `${foundRags.length} RAG ${foundRags.length === 1 ? 'search' : 'searches'}`
       ].filter(Boolean);
+      const secretOverrideNote = secretRows.length ? ` (incl. ${secretRows.length} possible-secret match${secretRows.length === 1 ? '' : 'es'})` : '';
       notifyView(tabId, summaryParts.length
-        ? `Auto-sent ${summaryParts.join(', ')} (round ${session.rounds}). Waiting for reply…`
-        : `Auto-sent unavailable notice for ${unavailable.length + unavailableDirs.length} item${unavailable.length + unavailableDirs.length === 1 ? '' : 's'} (round ${session.rounds}). Waiting for reply…`, 'ok');
+        ? `Auto-sent ${summaryParts.join(', ')}${secretOverrideNote} (round ${session.rounds}). Waiting for reply…`
+        : `Auto-sent unavailable notice for ${unavailable.length + unavailableDirs.length} item${unavailable.length + unavailableDirs.length === 1 ? '' : 's'} (round ${session.rounds}). Waiting for reply…`, secretRows.length ? 'warn' : 'ok');
       scheduleAutoPoll(session, runId);
     } catch (e) {
       if (stale()) return;

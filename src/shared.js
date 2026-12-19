@@ -8,11 +8,11 @@
   const sensitive = /(^|\/)(\.env(?:\..*)?|.*\.(pem|key|p12|pfx)|credentials(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|package-lock\.json|yarn\.lock)$/i;
   const SECRET_SCRUB_RES = [
     /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
-    /((?:api[_-]?key|secret|password|access[_-]?token|authorization)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?|\bbearer\s+)(?!\[REDACTED\])([^\s"',;}{]{8,})/gi,
+    /((?<!\b(?:has|is))(?:api[_-]?key|secret|password|access[_-]?token|authorization)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?|\bbearer\s+)(?!\[REDACTED\])([^\s"',;}{]{8,})/gi,
     /\b(?:ghp_|gho_|ghu_|ghs_|sk_live_|sk_test_|sk-|AKIA|AIza)[A-Za-z0-9_-]{10,}/g
   ];
-  // Boolean secret detector aligned with SECRET_SCRUB_RES without flagging [REDACTED], code expressions, or bare prose.
-  const secret = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?:api[_-]?key|secret|password|access[_-]?token|authorization)["']?\s*[=:]\s*["']?(?:(?:bearer|basic)\s+)?(?!\[REDACTED\]|os\.environ\.get\(|Optional\[)[^\s"',;}{]{8,}|\bbearer\s+(?!\[REDACTED\])[A-Za-z0-9._~+/-]{12,}|\b(?:ghp_|gho_|ghu_|ghs_|sk_live_|sk_test_|sk-|AKIA|AIza)[A-Za-z0-9_-]{10,}/i;
+  // Boolean secret detector aligned with SECRET_SCRUB_RES without flagging [REDACTED], code expressions, hasSecret/isSecret flags, or bare prose.
+  const secret = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?<!\b(?:has|is))(?:api[_-]?key|secret|password|access[_-]?token|authorization)["']?\s*[=:]\s*["']?(?:(?:bearer|basic)\s+)?(?!\[REDACTED\]|os\.environ\.get\(|Optional\[)[^\s"',;}{]{8,}|\bbearer\s+(?!\[REDACTED\])[A-Za-z0-9._~+/-]{12,}|\b(?:ghp_|gho_|ghu_|ghs_|sk_live_|sk_test_|sk-|AKIA|AIza)[A-Za-z0-9_-]{10,}/i;
   const extension = /\.(html|css|scss|js|mjs|cjs|jsx|ts|tsx|json|py|md|txt|yaml|yml|toml|rs|go|java|vue|svelte|sql)$/i;
   const bytes = text => new TextEncoder().encode(text).length;
   const pathKey = path => path.normalize('NFC').toLowerCase();

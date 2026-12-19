@@ -27,7 +27,7 @@ const LOG_STR_CAP = 400;
 const ANSI_RE = /\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g;
 const SECRET_SCRUB_RES = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
-  /((?:api[_-]?key|secret|password|access[_-]?token|authorization)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?|\bbearer\s+)(?!\[REDACTED\])([^\s"',;}{]{8,})/gi,
+  /((?<!\b(?:has|is))(?:api[_-]?key|secret|password|access[_-]?token|authorization)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?|\bbearer\s+)(?!\[REDACTED\])([^\s"',;}{]{8,})/gi,
   /\b(?:ghp_|gho_|ghu_|ghs_|sk_live_|sk_test_|sk-|AKIA|AIza)[A-Za-z0-9_-]{10,}/g
 ];
 const SECRET_ENV_KEY_RE = /(?:^|_)(?:API_KEY|APIKEY|SECRET_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|AUTH_TOKEN|ACCESS_KEY|PRIVATE_KEY|CREDENTIALS?|COOKIE)$/i;

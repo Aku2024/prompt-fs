@@ -532,3 +532,17 @@ test('host handoffSave and handoffLoad redact secrets, bound size, isolate folde
     fs.rmSync(tmpCfg, { recursive: true, force: true });
   }
 });
+
+test('secret regex ignores hasSecret/isSecret boolean flags while still catching real credentials', () => {
+  const pfs = loadPromptFs();
+  assert.equal(pfs.secret.test('const hasSecret = hasExecResults && secret.test(combinedPrompt);'), false);
+  assert.equal(pfs.secret.test('const hasSecret = !execBatchSecretEl.hidden;'), false);
+  assert.equal(pfs.secret.test('const isSecret = false;'), false);
+  assert.equal(pfs.secret.test('const dbPassword = "supersecretpassword";'), true);
+  assert.equal(pfs.secret.test('const client_secret = "supersecretvalue";'), true);
+  assert.equal(pfs.secret.test('const userSecret = "abcdefghijkl";'), true);
+  if (host) {
+    assert.equal(host.redactSecrets('const hasSecret = hasExecResults;'), 'const hasSecret = hasExecResults;');
+    assert.equal(host.redactSecrets('const dbPassword = "supersecretpassword";'), 'const dbPassword = "[REDACTED]";');
+  }
+});

@@ -3165,6 +3165,91 @@ test('cross-session handoff URL paste, tab reuse, fill-here, quota overflow rota
   assert.equal(hostCalls.filter(c => c.action === 'colabStop').length, 0);
 });
 
+test('per-folder opt-auto-send-secrets allows possible-secret files/outputs in Auto-serve while keeping sensitive files blocked', async () => {
+  const storageData = new Map();
+  const fakeLocalStorage = {
+    async get(k) {
+      if (Array.isArray(k)) return Object.fromEntries(k.map(x => [x, storageData.get(x)]));
+      return { [k]: storageData.get(k) };
+    },
+    async set(obj) { for (const [k, v] of Object.entries(obj)) storageData.set(k, v); }
+  };
+  const dir = new Directory('project', {
+    'config.js': 'const api_key = "sk-abcdefghijklmnopqrstuvwxyz123456";\n',
+    '.env': 'SECRET=1\n'
+  });
+  const h = harness({ localStorage: fakeLocalStorage });
+  await h.link(dir);
+  assert.equal(h.get('opt-auto-send-secrets').checked, false, 'override must default to off');
+
+  h.get('opt-auto-send-secrets').checked = true;
+  h.get('opt-auto-send-secrets').onchange();
+  assert.equal(storageData.get('folder:project').autoSendSecrets, true);
+
+  let onHostMsg;
+  h.context.chrome.runtime.connectNative = () => ({
+    onMessage: { addListener(fn) { onHostMsg = fn; } },
+    onDisconnect: { addListener() {} },
+    postMessage(msg) {
+      if (msg.action === 'guardCheck') {
+        return onHostMsg({ id: msg.id, ok: true, dcg: false, results: msg.items.map(() => ({ blocked: false, reasons: [] })) });
+      }
+      if (msg.action === 'exec') {
+        return onHostMsg({ id: msg.id, ok: true, exitCode: 0, durationMs: 5, cwd: '/proj', stdout: 'fixture="sk_live_1234567890abcdef"\n', stderr: '' });
+      }
+      onHostMsg({ id: msg.id, ok: true });
+    }
+  });
+
+  h.get('opt-exec').checked = true;
+  h.get('opt-exec-auto').checked = true;
+  const fills = [];
+  let replyMode = 'file';
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'fill') { fills.push(msg); return { ok: true, sent: true }; }
+    if (msg.type === 'status') {
+      if (replyMode === 'file') {
+        return {
+          generating: false, hasReply: true, replyId: 1, replyFingerprint: 'sec-ov-1',
+          requests: ['config.js', '.env'], dirRequests: [], ragRequests: [], execRequests: [], files: [],
+          replyText: 'READ_FILE: config.js\nREAD_FILE: .env', originalTask: 'Task',
+          tokenUsage: { used: 10000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+        };
+      }
+      return {
+        generating: false, hasReply: true, replyId: 2, replyFingerprint: 'sec-ov-2',
+        requests: [], dirRequests: [], ragRequests: [],
+        execRequests: [{ kind: 'cmd', lang: 'cmd', code: 'echo fixture', target: 'local', fp: 'ex-sec-1' }],
+        files: [], replyText: 'RUN_CMD: echo fixture', originalTask: 'Task',
+        tokenUsage: { used: 12000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+      };
+    }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  await startAuto(h);
+  assert.equal(fills.length, 1, 'possible-secret file should be auto-sent when override is enabled');
+  assert.match(fills[0].prompt, /FILE: config\.js/);
+  assert.match(fills[0].prompt, /sk-abcdefghijklmnopqrstuvwxyz123456/);
+  assert.doesNotMatch(fills[0].prompt, /SECRET=1/, 'sensitive .env must stay blocked');
+  assert.match(fills[0].prompt, /\.env.*sensitive, not sent/i);
+  assert.match(h.status(), /possible-secret/i);
+
+  replyMode = 'exec';
+  await h.context.promptFs.autoStep(); await tick(h);
+  await h.context.promptFs.autoStep(); await tick(h);
+  await h.context.promptFs.autoStep(); await tick(h);
+  assert.equal(fills.length, 2, 'exec output with possible secret should auto-send when override is enabled');
+  assert.match(fills[1].prompt, /sk_live_1234567890abcdef/);
+  assert.equal(h.get('auto-toggle').checked, true);
+
+  // Linking another folder without the pref resets the toggle back to off.
+  const otherDir = new Directory('other', { 'a.js': 'export const a = 1;\n' });
+  await h.link(otherDir);
+  assert.equal(h.get('opt-auto-send-secrets').checked, false);
+});
+
 (async () => {
   let failed = 0;
   for (const { name, fn } of tests) {
