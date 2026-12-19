@@ -13,4 +13,5 @@
     return el.innerText || el.textContent || '';
   }
 =======
-  const THOUGHT_SELECTOR = 'ms-thought-chunk, .thought-container, .t
+  const THOUGHT_SELECTOR = 'ms-thought-chunk, .thought-container, .thinking-container, [data-testid="thought-chunk"]';
+  const REPLY_SKIP_SELECTOR = `${THOUGHT_SELECTOR}, [class*="tho
