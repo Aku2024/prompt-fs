@@ -7,12 +7,12 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
+const { isSafeRelativePath, runPxpipe, normalizePxpipeModel, defaultPxpipeModel } = require('./pxpipe-shared.cjs');
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.PXPIPE_BRIDGE_PORT || 47822);
-const DEFAULT_MODEL = process.env.PXPIPE_MODEL || 'gemini-4-neon';
+const DEFAULT_MODEL = defaultPxpipeModel();
 const MAX_BODY_BYTES = 50 * 1024 * 1024; // 50 MB JSON envelope for up to 25 MB raw source
-const WINDOWS_RESERVED = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
 
 let activeExports = 0;
 
@@ -35,42 +35,6 @@ function sendJson(req, res, status, data, isReadOnlyHealth = false) {
   if (res.writableEnded) return;
   res.writeHead(status, corsHeaders(req, isReadOnlyHealth));
   res.end(JSON.stringify(data));
-}
-
-// Resolve pxpipe's Node JS entry directly on Windows so we never go through
-// cmd.exe (avoiding the 8,191-char CLI cap and orphaned child processes).
-function resolvePxpipeBin() {
-  if (process.platform === 'win32' && process.env.APPDATA) {
-    const cli = path.join(process.env.APPDATA, 'npm', 'node_modules', 'pxpipe-proxy', 'bin', 'cli.js');
-    if (fs.existsSync(cli)) return { cmd: process.execPath, prefix: [cli] };
-  }
-  const isWin = process.platform === 'win32';
-  return isWin ? { cmd: 'cmd.exe', prefix: ['/d', '/s', '/c', 'pxpipe'] } : { cmd: 'pxpipe', prefix: [] };
-}
-
-function runPxpipe(args, { cwd, timeoutMs = 180_000 } = {}) {
-  return new Promise((resolve, reject) => {
-    const { cmd, prefix } = resolvePxpipeBin();
-    execFile(cmd, [...prefix, ...args], { cwd, timeout: timeoutMs, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) {
-        const msg = (stderr || stdout || err.message || 'pxpipe failed').trim();
-        return reject(new Error(msg));
-      }
-      resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
-    });
-  });
-}
-
-function isSafeRelativePath(rel) {
-  if (typeof rel !== 'string' || !rel || rel.length > 180) return false;
-  if (rel.startsWith('/') || rel.startsWith('\\') || /^[a-zA-Z]:/.test(rel)) return false;
-  const parts = rel.replace(/\\/g, '/').split('/');
-  return parts.every(p =>
-    p && p !== '.' && p !== '..' &&
-    !/[. ]$/.test(p) &&
-    !WINDOWS_RESERVED.test(p) &&
-    !/[<>:"|?*\x00-\x1f]/.test(p)
-  );
 }
 
 function readJsonBody(req) {
@@ -127,8 +91,7 @@ async function handleExport(req, res) {
       fs.writeFileSync(dest, f.content, 'utf8');
     }
 
-    const rawModel = String(body.model || '').trim();
-    const model = rawModel && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(rawModel) ? rawModel : DEFAULT_MODEL;
+    const model = normalizePxpipeModel(body.model, DEFAULT_MODEL);
     // Pass '.' as the single directory target so pxpipe preserves full relative
     // paths (e.g. src/a/index.js) and never hits Windows' 8,191-char CLI limit.
     const args = ['export', '--model', model, '--out', outBase, '--json', '.'];

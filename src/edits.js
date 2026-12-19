@@ -12,7 +12,9 @@
 
   const START = /^<{7} ?SEARCH\s*$/, MIDDLE = /^={7}\s*$/, END = /^>{7} ?REPLACE\s*$/;
   function isEditScript(text) {
-    return /^<{7} ?SEARCH\s*$/m.test(text) && /^>{7} ?REPLACE\s*$/m.test(text);
+    const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+    const first = lines.find(l => l.trim());
+    return Boolean(first && START.test(first) && lines.some(l => END.test(l)));
   }
 
   function parseEdits(script) {

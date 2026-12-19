@@ -2701,7 +2701,9 @@ test('Colab guard-stopped exec preserves partial stdout/stderr/autoStopped, skip
     throw Error('Unexpected message: ' + msg.type);
   };
 
-  const autoStart = startAuto(h);
+  await startAuto(h);
+  await h.context.promptFs.autoStep(); await tick(h);
+  const autoStart = h.context.promptFs.autoStep();
   for (let i = 0; i < 20 && !pendingExec; i++) await tick(h);
   assert.ok(pendingExec, 'colabExec should be in flight');
   assert.equal(h.get('colab-progress').hidden, false);
