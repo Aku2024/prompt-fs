@@ -2913,6 +2913,258 @@ test('resilience hardening: quota classification + model switch, 300k sector aut
   assert.equal(h.get('resume-sector').hidden, false, 'saved sector handoff button should be visible');
 });
 
+test('extractLatestReplyText strips AI Studio toolbar/footer icons and keeps prose and code blocks', () => {
+  const rctx = { console, TextEncoder, TextDecoder, Map, Set, JSON };
+  vm.createContext(rctx);
+  vm.runInContext(['src/shared.js', 'src/edits.js', 'src/replies.js'].map(f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8')).join('\n'), rctx);
+  const el = (tag, attrs = {}, children = [], text = '') => {
+    const node = {
+      nodeType: 1, tagName: tag.toUpperCase(), attributes: attrs, className: attrs.class || '',
+      hidden: Boolean(attrs.hidden), children: [], childNodes: [], parentElement: null,
+      textContent: text, innerText: text,
+      getAttribute(k) { return this.attributes[k] ?? null; },
+      matches(sel) {
+        return sel.split(',').map(s => s.trim()).filter(Boolean).some(part => {
+          const lower = part.toLowerCase();
+          if (lower === this.tagName.toLowerCase()) return true;
+          if (lower.startsWith('.')) return this.className.split(/\s+/).includes(lower.slice(1));
+          const cm = lower.match(/^\[class\*="([^"]+)"(?:\s+i)?\]$/);
+          if (cm) return this.className.toLowerCase().includes(cm[1].toLowerCase());
+          const tm = lower.match(/^\[data-testid="([^"]+)"\]$/);
+          if (tm) return this.attributes['data-testid'] === tm[1];
+          return false;
+        });
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.matches?.(sel) || (sel.includes('[hidden]') && cur.hidden) || (sel.includes('[aria-hidden="true"]') && cur.attributes?.['aria-hidden'] === 'true')) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const visit = n => { for (const c of n.children || []) { if (c.matches?.(sel)) out.push(c); visit(c); } };
+        visit(this);
+        return out;
+      }
+    };
+    for (const c of children) {
+      if (typeof c === 'string') node.childNodes.push({ nodeType: 3, nodeValue: c, textContent: c, parentElement: node });
+      else { c.parentElement = node; node.children.push(c); node.childNodes.push(c); }
+    }
+    return node;
+  };
+  const turn = el('ms-chat-turn', {}, [
+    el('ms-thought-chunk', {}, [], 'Internal thinking notes'),
+    el('div', { class: 'actions-container' }, [
+      el('button', {}, [el('mat-icon', {}, [], 'edit')]),
+      el('button', {}, [el('mat-icon', {}, [], 'more_vert')])
+    ]),
+    el('ms-chat-turn-options', {}, [], 'copy_all'),
+    el('p', {}, ['Completed patch in src/app.js cleanly.']),
+    el('ms-code-block', {}, [
+      el('button', {}, [el('mat-icon', {}, [], 'content_copy')]),
+      el('pre', {}, [el('code', {}, [], 'const answer = 42;')])
+    ]),
+    el('span', { class: 'sr-only' }, [], 'Screen reader label'),
+    el('span', { class: 'cdk-visually-hidden' }, [], 'Hidden a11y label'),
+    el('div', { class: 'turn-footer' }, [
+      el('button', {}, [el('mat-icon', {}, [], 'thumb_up')]),
+      el('button', {}, [el('mat-icon', {}, [], 'thumb_down')]),
+      el('span', {}, [], '12:57 AM · 31.6s')
+    ]),
+    el('ms-turn-footer', {}, [], 'Model footer timestamp')
+  ]);
+  const cleaned = rctx.promptFs.extractLatestReplyText(turn);
+  assert.match(cleaned, /Completed patch in src\/app\.js cleanly\./);
+  assert.match(cleaned, /const answer = 42;/);
+  for (const noise of ['Internal thinking notes', 'edit', 'more_vert', 'copy_all', 'content_copy', 'thumb_up', 'thumb_down', '12:57 AM', '31.6s', 'Screen reader label', 'Hidden a11y label', 'Model footer timestamp']) {
+    assert.ok(!cleaned.includes(noise), `Expected extractLatestReplyText to strip "${noise}", got: ${cleaned}`);
+  }
+});
+
+test('cross-session handoff URL paste, tab reuse, fill-here, quota overflow rotation, and shared host handoff sync', async () => {
+  const storageData = new Map();
+  const fakeLocalStorage = {
+    async get(k) {
+      if (Array.isArray(k)) return Object.fromEntries(k.map(x => [x, storageData.get(x)]));
+      return { [k]: storageData.get(k) };
+    },
+    async set(obj) { for (const [k, v] of Object.entries(obj)) storageData.set(k, v); }
+  };
+  const dir = new Directory('project', { 'a.js': 'export const a = 1;\n' });
+  const h = harness({ localStorage: fakeLocalStorage });
+
+  const hostCalls = [];
+  let hostHandoff = null;
+  let onHostMsg;
+  h.context.chrome.runtime.connectNative = () => ({
+    onMessage: { addListener(fn) { onHostMsg = fn; } },
+    onDisconnect: { addListener() {} },
+    postMessage(msg) {
+      hostCalls.push(msg);
+      if (msg.action === 'handoffSave') {
+        hostHandoff = msg.handoff;
+        return onHostMsg({ id: msg.id, ok: true, handoff: msg.handoff });
+      }
+      if (msg.action === 'handoffLoad') {
+        return onHostMsg({ id: msg.id, ok: true, handoff: hostHandoff });
+      }
+      onHostMsg({ id: msg.id, ok: true });
+    }
+  });
+
+  // Pre-seed older local handoff and newer host handoff (simulating Chrome Instance 2).
+  storageData.set('handoff:project', {
+    version: 1, folder: 'project', sectorNum: 2, reason: 'wrap_up',
+    createdAt: '2026-12-19T10:00:00.000Z', promptText: 'OLD LOCAL SECTOR 2'
+  });
+  hostHandoff = {
+    version: 1, folder: 'project', sectorNum: 4, reason: 'quota_overflow',
+    createdAt: '2026-12-19T12:00:00.000Z', promptText: 'NEWER HOST SECTOR 4',
+    targetUrl: 'https://aistudio.google.com/u/1/prompts/new_chat'
+  };
+  await h.link(dir);
+  assert.equal(h.get('resume-sector').hidden, false);
+  assert.equal(h.get('resume-sector').textContent, 'Resume Sector 4');
+
+  // Clicking Resume Sector refreshes from host even if local memory was older.
+  hostHandoff = {
+    version: 1, folder: 'project', sectorNum: 5, reason: 'quota_overflow',
+    createdAt: '2026-12-19T13:00:00.000Z', promptText: 'FRESHEST HOST SECTOR 5',
+    targetUrl: 'https://aistudio.google.com/u/1/prompts/new_chat'
+  };
+  await h.get('resume-sector').onclick();
+  assert.equal(h.get('handoff-pane').hidden, false);
+  assert.equal(h.get('handoff-prompt').value, 'FRESHEST HOST SECTOR 5');
+  assert.equal(h.get('handoff-target-url').value, 'https://aistudio.google.com/u/1/prompts/new_chat');
+
+  // Track tab queries/updates/creates/sends.
+  const tabMap = new Map([
+    [10, { id: 10, url: 'https://aistudio.google.com/u/0/prompts/new_chat', status: 'complete' }],
+    [15, { id: 15, url: 'https://aistudio.google.com/u/1/prompts/new_chat', status: 'complete' }]
+  ]);
+  const createdTabs = [];
+  const updatedTabs = [];
+  const fills = [];
+  let activeTabId = 10;
+  let quotaTabIds = new Set();
+  h.context.chrome.tabs.query = async () => [...tabMap.values()].map(t => ({ ...t, active: t.id === activeTabId }));
+  h.context.chrome.tabs.get = async id => tabMap.get(id) || null;
+  h.context.chrome.tabs.update = async (id, opts) => {
+    updatedTabs.push({ id, ...opts });
+    if (opts.active) activeTabId = id;
+    return tabMap.get(id) || null;
+  };
+  h.context.chrome.tabs.create = async opts => {
+    const t = { id: 20 + createdTabs.length, url: opts.url, status: 'complete' };
+    createdTabs.push(t);
+    tabMap.set(t.id, t);
+    if (opts.active) activeTabId = t.id;
+    return t;
+  };
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'switchModel') return { ok: false, error: 'no fallback' };
+    if (msg.type === 'fill') { fills.push({ tabId, ...msg }); return { ok: true, sent: true }; }
+    if (msg.type === 'status') {
+      if (quotaTabIds.has(tabId)) {
+        return {
+          generating: false, hasReply: true, replyId: 9, replyFingerprint: 'q-' + tabId,
+          requests: [], dirRequests: [], ragRequests: [], execRequests: [], files: [],
+          replyText: 'Completed step 1.', replyError: 'Quota exceeded: reached daily limit.',
+          replyErrorType: 'quota', replyErrorSource: 'toast', currentModel: 'Gemini 4 Neon',
+          originalTask: 'Keep going', tokenUsage: { used: 50000, limit: 1000000, source: 'page' },
+          draftNonEmpty: false
+        };
+      }
+      return {
+        generating: true, hasReply: false, replyId: null, replyFingerprint: '',
+        requests: [], dirRequests: [], ragRequests: [], execRequests: [], files: [],
+        replyText: '', originalTask: 'Keep going',
+        tokenUsage: { used: 50000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+      };
+    }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  // Invalid target URLs must be rejected without creating/querying tabs.
+  for (const badUrl of ['javascript:alert(1)', 'http://aistudio.google.com/prompts/new_chat', 'file:///etc/passwd', 'https://evil.example/chat']) {
+    h.get('handoff-target-url').value = badUrl;
+    h.get('handoff-pane').hidden = false;
+    await h.click('launch-fresh-chat');
+    assert.match(h.status(), /supported HTTPS/i);
+    assert.equal(createdTabs.length, 0, badUrl);
+  }
+
+  // Exact normalized URL already open in tab 15 -> focus & reuse tab 15 (no duplicate tab created).
+  h.get('handoff-target-url').value = 'https://aistudio.google.com/u/1/prompts/new_chat#frag';
+  await h.click('launch-fresh-chat');
+  assert.equal(createdTabs.length, 0, 'existing tab with matching normalized URL must be reused');
+  assert.ok(updatedTabs.some(u => u.id === 15 && u.active === true));
+  assert.equal(fills.at(-1).tabId, 15);
+  assert.equal(fills.at(-1).prompt, 'FRESHEST HOST SECTOR 5');
+  assert.equal(h.get('handoff-pane').hidden, true);
+  assert.equal(h.get('auto-toggle').checked, true);
+  assert.equal(h.get('auto-recover').checked, true);
+
+  // Valid URL NOT yet open -> creates new tab.
+  h.get('handoff-pane').hidden = false;
+  h.get('handoff-prompt').value = 'SECTOR 6 PROMPT';
+  h.get('handoff-target-url').value = 'https://claude.ai/new';
+  await h.click('launch-fresh-chat');
+  assert.equal(createdTabs.length, 1);
+  assert.equal(createdTabs[0].url, 'https://claude.ai/new');
+  assert.equal(fills.at(-1).tabId, createdTabs[0].id);
+
+  // Blank target URL -> falls back to sites.freshChatUrl(host).
+  h.get('handoff-pane').hidden = false;
+  h.get('handoff-prompt').value = 'SECTOR 7 PROMPT';
+  h.get('handoff-target-url').value = '';
+  await h.click('launch-fresh-chat');
+  assert.equal(createdTabs.length, 2);
+  assert.equal(createdTabs[1].url, 'https://claude.ai/new');
+
+  // Fill & start auto here -> submits into currently active tab and arms Auto-serve + Auto-recover.
+  activeTabId = 10;
+  h.get('handoff-pane').hidden = false;
+  h.get('handoff-prompt').value = 'RESUME HERE PROMPT';
+  await h.click('resume-here-handoff');
+  assert.equal(fills.at(-1).tabId, 10);
+  assert.equal(fills.at(-1).prompt, 'RESUME HERE PROMPT');
+  assert.equal(h.get('handoff-pane').hidden, true);
+  assert.equal(h.get('auto-toggle').checked, true);
+  assert.equal(h.get('auto-recover').checked, true);
+
+  // Quota auto-overflow rotation: skips invalid & current (/u/0/), rotates tab 10 -> tab 15 (/u/1/), then tab 15 -> /u/2/, keeps Colab alive, and saves to host.
+  h.get('set-overflowChatUrls').value = [
+    'http://aistudio.google.com/bad',
+    'https://aistudio.google.com/u/0/prompts/new_chat',
+    'https://aistudio.google.com/u/1/prompts/new_chat',
+    'https://aistudio.google.com/prompts/new_chat?authuser=2'
+  ].join('\n');
+  h.get('set-overflowChatUrls').onchange();
+  quotaTabIds.add(10);
+  const savesBefore = hostCalls.filter(c => c.action === 'handoffSave').length;
+  await h.context.promptFs.autoStep(10);
+  await tick(h);
+  assert.equal(activeTabId, 15, 'quota overflow should rotate from /u/0/ to existing /u/1/ tab');
+  assert.equal(hostCalls.filter(c => c.action === 'handoffSave').length, savesBefore + 1);
+  assert.equal(hostHandoff.targetUrl, 'https://aistudio.google.com/u/1/prompts/new_chat');
+  assert.equal(hostCalls.filter(c => c.action === 'colabStop').length, 0, 'quota overflow must keep Colab alive');
+
+  // Second quota hit on tab 15 (/u/1/) rotates forward to ?authuser=2 without bouncing back to /u/1/.
+  quotaTabIds.add(15);
+  await h.context.promptFs.autoStep(15);
+  await tick(h);
+  assert.equal(createdTabs.length, 3);
+  assert.equal(createdTabs[2].url, 'https://aistudio.google.com/prompts/new_chat?authuser=2');
+  assert.equal(hostCalls.filter(c => c.action === 'colabStop').length, 0);
+});
+
 (async () => {
   let failed = 0;
   for (const { name, fn } of tests) {

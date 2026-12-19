@@ -446,3 +446,89 @@ test('pxpipe model ids allow provider prefixes and effort suffixes, and reject o
   assert.equal(shared.defaultPxpipeModel({ PXPIPE_MODEL: '--help' }), 'gemini-4-neon');
   assert.equal(shared.defaultPxpipeModel({}), 'gemini-4-neon');
 });
+
+test('host handoffSave and handoffLoad redact secrets, bound size, isolate folder keys, and return latest record', () => {
+  if (!host) return;
+  const tmpCfg = fs.mkdtempSync(path.join(os.tmpdir(), 'pfs-handoff-test-'));
+  const prevAppData = process.env.APPDATA;
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  const prevCache = require.cache[hostPath];
+  const sent = [];
+  try {
+    process.env.APPDATA = tmpCfg;
+    process.env.XDG_CONFIG_HOME = tmpCfg;
+    delete require.cache[hostPath];
+    const isoHost = require(hostPath);
+    isoHost.__setSendMessageForTest(m => sent.push(m));
+
+    // Secret redaction + safe path traversal key + non-HTTPS URL scrubbing.
+    isoHost.handleHandoffSave(1, {
+      handoff: {
+        folder: '../../evil/proj',
+        sectorNum: 2,
+        reason: 'quota_overflow',
+        createdAt: '2026-12-19T10:00:00.000Z',
+        usedTokens: 300000,
+        branch: 'prompt-fs/auto-1',
+        commitCount: 3,
+        originalTask: 'Fix auth with api_key=sk_live_1234567890abcdef',
+        promptText: 'Continue sector 2 using token AIzaSyFakeSecretValue123456',
+        sourceUrl: 'https://aistudio.google.com/u/0/prompts/new_chat',
+        targetUrl: 'javascript:alert(1)'
+      }
+    });
+    const save1 = sent.pop();
+    assert.equal(save1.ok, true);
+    assert.ok(!save1.key.includes('/') && !save1.key.includes('..'));
+    const file1 = path.join(isoHost.HANDOFFS_DIR, save1.key + '.json');
+    assert.ok(file1.startsWith(path.resolve(isoHost.HANDOFFS_DIR) + path.sep));
+    const disk1 = JSON.parse(fs.readFileSync(file1, 'utf8'));
+    assert.equal(disk1.version, 1);
+    assert.equal(disk1.sourceUrl, 'https://aistudio.google.com/u/0/prompts/new_chat');
+    assert.equal(disk1.targetUrl, '');
+    assert.ok(!disk1.originalTask.includes('sk_live_1234567890abcdef'));
+    assert.ok(!disk1.promptText.includes('AIzaSyFakeSecretValue123456'));
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(file1).mode & 0o777, 0o600);
+    }
+
+    // Newer record in a second folder + size bound <= 256 KB.
+    isoHost.handleHandoffSave(2, {
+      handoff: {
+        folder: 'second-proj',
+        sectorNum: 3,
+        reason: 'sector_rollover',
+        createdAt: '2026-12-19T12:00:00.000Z',
+        promptText: 'X'.repeat(300 * 1024),
+        sourceUrl: 'http://aistudio.google.com/insecure',
+        targetUrl: 'https://aistudio.google.com/u/1/prompts/new_chat'
+      }
+    });
+    const save2 = sent.pop();
+    assert.equal(save2.ok, true);
+    assert.equal(save2.truncated, true);
+    const file2 = path.join(isoHost.HANDOFFS_DIR, save2.key + '.json');
+    assert.ok(fs.statSync(file2).size <= isoHost.HANDOFF_MAX_BYTES);
+    const disk2 = JSON.parse(fs.readFileSync(file2, 'utf8'));
+    assert.equal(disk2.sourceUrl, '');
+    assert.equal(disk2.targetUrl, 'https://aistudio.google.com/u/1/prompts/new_chat');
+
+    // Load specific folder.
+    isoHost.handleHandoffLoad(3, { folder: '../../evil/proj' });
+    const load1 = sent.pop();
+    assert.equal(load1.ok, true);
+    assert.equal(load1.handoff.sectorNum, 2);
+
+    // Load without folder returns most recent across folders.
+    isoHost.handleHandoffLoad(4, {});
+    const loadLatest = sent.pop();
+    assert.equal(loadLatest.ok, true);
+    assert.equal(loadLatest.handoff.folder, 'second-proj');
+    assert.equal(loadLatest.handoff.sectorNum, 3);
+  } finally {
+    if (prevAppData !== undefined) process.env.APPDATA = prevAppData; else delete process.env.APPDATA;
+    if (prevXdg !== undefined) process.env.XDG_CONFIG_HOME = prevXdg; else delete process.env.XDG_CONFIG_HOME;
+    if (prevCache) require.cache[hostPath] = prevCache; else delete require.cache[hostPath];
+    fs.rmSync(tmpCfg, { recursive: true, force: true });
+  }
+});
