@@ -632,10 +632,40 @@
     return Math.ceil(totalChars / 4);
   }
 
+  function execRequestsFromScope(scope, reqText = '', max = 10) {
+    const out = [], seen = new Set();
+    const add = item => {
+      if (!item || seen.has(item.fp) || out.length >= max) return;
+      seen.add(item.fp);
+      out.push(item);
+    };
+    const parseCmds = promptFs.cmdRequests || (() => []);
+    const parseCode = promptFs.execCodeBlock || (() => null);
+    for (const item of parseCmds(reqText, max)) add(item);
+    if (scope?.querySelectorAll) {
+      for (const el of scope.querySelectorAll('pre, ms-code-block')) {
+        if (excludedNode(el) || el.matches?.(THOUGHT_SELECTOR)) continue;
+        // Skip nested <pre> inside ms-code-block to avoid parsing the same block twice.
+        if (el.tagName === 'PRE' && el.closest?.('ms-code-block')) continue;
+        let insideThought = false;
+        let cur = el.parentElement;
+        while (cur && cur !== scope) {
+          if (cur.matches?.(THOUGHT_SELECTOR)) { insideThought = true; break; }
+          cur = cur.parentElement;
+        }
+        if (insideThought) continue;
+        const raw = el.querySelector?.('code')?.textContent || el.innerText || el.textContent || '';
+        const item = parseCode(raw);
+        if (item) add(item);
+      }
+    }
+    return out;
+  }
+
   Object.assign(promptFs, {
     detectLatestReply, assertReplyFinished, filesFromReply,
     parseTokenNumber, readTokenUsage, extractOriginalTask,
-    extractLatestReplyText, extractRequestText, detectReplyError, detectReplyErrorInfo,
+    extractLatestReplyText, extractRequestText, execRequestsFromScope, detectReplyError, detectReplyErrorInfo,
     estimateChatTokens, isGenerating
   });
 })();

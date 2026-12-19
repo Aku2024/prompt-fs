@@ -6,3 +6,6 @@ Thumbs.db
 prompt-fs-recovery-*.json
 playwright-report/
 test-results/
+# Locally generated Native Messaging host files (created by scripts/install-host.bat)
+scripts/com.prompt_fs.host.json
+scripts/prompt-fs-host.bat

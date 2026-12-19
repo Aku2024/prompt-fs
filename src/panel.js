@@ -5,13 +5,15 @@
 (() => {
   'use strict';
   const promptFs = globalThis.promptFs, sites = globalThis.promptFsSites;
-  const { LIMIT, FILE_LIMIT, SCAN_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, dirPathCheck, parse, parseRequestSpec, sliceLines } = promptFs;
-  const BACKUP_LIMIT = 20_000_000, AUTO_POLL_MS = 1500, MAX_AUTO_ROUNDS = 100, MAX_ERROR_RETRIES = 10, RESUME_PROMPT = 'continue where you left off', PXPIPE_BRIDGE_URL = 'http://127.0.0.1:47822';
+  const { LIMIT, FILE_LIMIT, SCAN_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, dirPathCheck, parse, parseRequestSpec, sliceLines, buildExecResultPrompt } = promptFs;
+  const BACKUP_LIMIT = 20_000_000, AUTO_POLL_MS = 1500, MAX_AUTO_ROUNDS = 100, MAX_ERROR_RETRIES = 10, RESUME_PROMPT = 'continue where you left off', PXPIPE_BRIDGE_URL = 'http://127.0.0.1:47822', NATIVE_HOST_NAME = 'com.prompt_fs.host';
   const EAGER_FILE_LIMIT = 400, MAX_INDEX_FILES = 3000, MAX_SCAN_DIRS = 3000, MAX_SCAN_ENTRIES = 50000, MAX_DEPTH = 20, SELECT_ALL_HYDRATE_LIMIT = 300, DIR_LIST_LIMIT = 200;
   let dir = null, busy = false, review = [], inventory = [], inventoryByKey = new Map(), cachedInventoryPaths = [], baseline = new Map(), history = [];
   let workspaceMode = 'eager', scanTruncated = false, truncatedDirs = [];
   let stagedReply = null, needsReconnect = false, requests = [];
   let requestsTabId = null, handoffTabId = null, viewedTabId = null, myWindowId = null;
+  let execItems = [], execTabId = null, hostPort = null, hostNextId = 1, hostRoots = {}, hostInstalled = null;
+  const hostPending = new Map();
   const sessions = new Map();
   function createSession(tabId, tabHost = '') {
     return {
@@ -69,7 +71,7 @@
   const store = globalThis.chrome?.storage?.local;
   const loadPrefs = async folder => { try { const key = 'folder:' + folder; return (await store?.get(key))?.[key] || {}; } catch { return {}; } };
   const savePrefs = folder => { if (!store || !folder) return; const selected = inventory.filter(f => f.check?.checked).map(f => f.path);
-    store.set({ ['folder:' + folder]: { selected, gitignore: $('opt-gitignore').checked, tree: $('opt-tree').checked, pxpipe: $('opt-pxpipe').checked } }).catch(() => {}); };
+    store.set({ ['folder:' + folder]: { selected, gitignore: $('opt-gitignore').checked, tree: $('opt-tree').checked, pxpipe: $('opt-pxpipe').checked, exec: $('opt-exec').checked } }).catch(() => {}); };
   let restoreSelection = null;
   const step = (id, n, label, hint) => h('button', { id, className: 'step' },
     h('span', { className: 'num', 'aria-hidden': 'true' }, h('span', { text: String(n) })),
@@ -99,6 +101,18 @@
   quickUndoBtn.hidden = true;
   const pxpipeStatusEl = h('span', { id: 'pxpipe-status', className: 'pxpipe-status', hidden: '' });
   pxpipeStatusEl.hidden = true;
+  const hostStatusEl = h('span', { id: 'host-status', className: 'pxpipe-status', hidden: '' });
+  hostStatusEl.hidden = true;
+  const execPaneEl = h('div', { id: 'exec-pane', hidden: '' },
+    h('div', { className: 'exec-head' },
+      h('h2', { text: 'The AI asked to run commands / code' }),
+      h('button', { id: 'exec-dismiss', className: 'small', text: 'Dismiss all' })),
+    h('div', { className: 'exec-root-row' },
+      h('input', { id: 'exec-root', type: 'text', placeholder: 'Project folder path (e.g. E:\\projects\\my-app)', 'aria-label': 'Project folder path for local execution' }),
+      h('button', { id: 'exec-save-root', className: 'small', text: 'Save path' })),
+    h('p', { id: 'exec-root-note', className: 'exec-note', text: 'Saved locally per folder name. Optional for RUN_CODE snippets; required for RUN_CMD.' }),
+    h('div', { id: 'exec-list' }));
+  execPaneEl.hidden = true;
   document.body.append(
     h('header', { id: 'drag' },
       h('h1', { text: 'prompt-fs' }), h('span', { id: 'folder-name' })),
@@ -131,6 +145,7 @@
           h('button', { id: 'send-requests', className: 'primary', text: 'Send requested files' }),
           h('button', { id: 'send-requests-auto', className: 'small', text: 'Send & resume auto' }),
           h('button', { id: 'skip-requests', text: 'Skip' }))),
+      execPaneEl,
       h('div', { id: 'review-pane', hidden: '' }, h('h2', { text: 'Changes in the latest reply' }), h('div', { id: 'changes' }),
         h('div', { className: 'review-actions' },
           h('button', { id: 'write', className: 'primary', text: 'Save files' }), h('button', { id: 'cancel', text: 'Discard' }))),
@@ -146,9 +161,12 @@
         h('div', { className: 'options' },
           h('label', {}, h('input', { id: 'opt-gitignore', type: 'checkbox' }), 'Skip .gitignore files'),
           h('label', {}, h('input', { id: 'opt-tree', type: 'checkbox' }), 'Send folder tree'),
-          h('label', { title: 'Render selected files to PNG pages via local pxpipe-bridge (scripts/install-pxpipe-bridge.bat or npm run pxpipe-bridge). READ_FILE spot-checks still send exact text.' },
+          h('label', { title: 'Render selected files to PNG pages via Native Messaging host (or local pxpipe-bridge fallback). READ_FILE spot-checks still send exact text.' },
             h('input', { id: 'opt-pxpipe', type: 'checkbox' }), 'Compress with pxpipe (PNG)'),
-          pxpipeStatusEl),
+          pxpipeStatusEl,
+          h('label', { title: 'Tell the AI it can request RUN_CMD / RUN_CODE blocks. Runs locally via scripts/prompt-fs-host.cjs (scripts/install-host.bat) only when you click Run.' },
+            h('input', { id: 'opt-exec', type: 'checkbox' }), 'Allow RUN_CMD / RUN_CODE'),
+          hostStatusEl),
         h('div', { id: 'files' })),
       h('details', { id: 'advanced' }, h('summary', {}, h('span', { text: 'More tools' })),
         group('Undo and backups', h('div', { className: 'actions' },
@@ -244,7 +262,8 @@
     handoffTabId = null; $('handoff-pane').hidden = true; $('handoff-prompt').value = ''; updateAutoMeta(); renderSessionStrip();
     $('folder').textContent = 'Linked: ' + dir.name;
     const prefs = await loadPrefs(dir.name);
-    $('opt-gitignore').checked = prefs.gitignore ?? true; $('opt-tree').checked = prefs.tree ?? true; $('opt-pxpipe').checked = prefs.pxpipe ?? false;
+    $('opt-gitignore').checked = prefs.gitignore ?? true; $('opt-tree').checked = prefs.tree ?? true; $('opt-pxpipe').checked = prefs.pxpipe ?? false; $('opt-exec').checked = prefs.exec ?? false;
+    if ($('opt-exec').checked) checkHostHealth();
     restoreSelection = prefs.selected || null;
     await scanContext(); $('context-files').open = inventory.length > 0; await saveSession();
     say(inventory.length ? 'Folder linked. Tick the files to share, then press Send files to chat.' : 'Folder linked. It has no shareable text files, but Apply latest reply can create files here.', 'ok');
@@ -283,6 +302,90 @@
     saveQueue = next.catch(() => false);
     return next;
   }
+  function getHostPort() {
+    if (hostPort) return hostPort;
+    if (typeof chrome?.runtime?.connectNative !== 'function') {
+      const err = Error('Native Messaging API is unavailable. Reload the extension after updating permissions.');
+      err.notInstalled = true;
+      throw err;
+    }
+    const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+    port.onMessage.addListener(msg => {
+      if (!msg || typeof msg !== 'object') return;
+      const entry = hostPending.get(msg.id);
+      if (!entry) return;
+      if (msg.event) { entry.onEvent?.(msg); return; }
+      hostPending.delete(msg.id);
+      if (msg.ok === false) entry.reject(Error(msg.error || 'Local host error.'));
+      else entry.resolve(msg);
+    });
+    port.onDisconnect.addListener(() => {
+      const lastErr = chrome.runtime?.lastError?.message || 'Native host disconnected.';
+      hostPort = null;
+      const notInstalled = /not found|forbidden|unknown host/i.test(lastErr);
+      if (notInstalled) hostInstalled = false;
+      for (const [, entry] of hostPending) {
+        const err = Error(lastErr);
+        if (notInstalled) err.notInstalled = true;
+        entry.reject(err);
+      }
+      hostPending.clear();
+    });
+    hostPort = port;
+    return port;
+  }
+  function hostRequest(actionName, payload = {}, { onEvent = null, timeoutMs = 0 } = {}) {
+    return new Promise((resolve, reject) => {
+      let port;
+      try { port = getHostPort(); } catch (e) { return reject(e); }
+      const id = hostNextId++;
+      let timer = null;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (hostPending.has(id)) {
+            hostPending.delete(id);
+            reject(Error(`Local host request "${actionName}" timed out.`));
+          }
+        }, timeoutMs);
+      }
+      hostPending.set(id, {
+        onEvent,
+        resolve: val => { if (timer) clearTimeout(timer); resolve(val); },
+        reject: err => { if (timer) clearTimeout(timer); reject(err); }
+      });
+      try {
+        port.postMessage({ id, action: actionName, ...payload });
+      } catch (e) {
+        if (timer) clearTimeout(timer);
+        hostPending.delete(id);
+        reject(e);
+      }
+    });
+  }
+  async function checkHostHealth() {
+    if (!$('opt-exec').checked) {
+      hostStatusEl.hidden = true;
+      return false;
+    }
+    hostStatusEl.hidden = false;
+    hostStatusEl.textContent = 'checking host…';
+    hostStatusEl.removeAttribute('data-state');
+    try {
+      const data = await hostRequest('ping', {}, { timeoutMs: 8000 });
+      hostInstalled = true;
+      hostRoots = data.roots || {};
+      if (dir && hostRoots[dir.name] && !$('exec-root').value.trim()) $('exec-root').value = hostRoots[dir.name];
+      hostStatusEl.textContent = `host ready · ${data.node || 'node'}`;
+      hostStatusEl.setAttribute('data-state', 'ready');
+      hostStatusEl.title = `Native host ${data.version || ''} (${data.configPath || ''})`;
+      return true;
+    } catch (e) {
+      hostStatusEl.textContent = 'host offline';
+      hostStatusEl.setAttribute('data-state', 'offline');
+      hostStatusEl.title = 'Run scripts/install-host.bat once with your Chrome extension ID to enable local execution & server-free pxpipe.';
+      return false;
+    }
+  }
   async function checkPxpipeHealth() {
     if (!$('opt-pxpipe').checked) {
       pxpipeStatusEl.hidden = true;
@@ -291,6 +394,19 @@
     pxpipeStatusEl.hidden = false;
     pxpipeStatusEl.textContent = 'checking…';
     pxpipeStatusEl.removeAttribute('data-state');
+    if (typeof chrome?.runtime?.connectNative === 'function') {
+      try {
+        const data = await hostRequest('ping', {}, { timeoutMs: 8000 });
+        hostInstalled = true;
+        hostRoots = data.roots || {};
+        if (data.pxpipe) {
+          pxpipeStatusEl.textContent = `ready · ${data.model || 'pxpipe'} (native)`;
+          pxpipeStatusEl.setAttribute('data-state', 'ready');
+          pxpipeStatusEl.title = `Native Messaging host ${data.version || ''} (no server needed)`;
+          return true;
+        }
+      } catch {}
+    }
     try {
       const res = await fetch(PXPIPE_BRIDGE_URL + '/health');
       const data = await res.json();
@@ -303,7 +419,7 @@
     } catch {}
     pxpipeStatusEl.textContent = 'offline';
     pxpipeStatusEl.setAttribute('data-state', 'offline');
-    pxpipeStatusEl.title = 'Start pxpipe-bridge via scripts/install-pxpipe-bridge.bat or npm run pxpipe-bridge in prompt-fs';
+    pxpipeStatusEl.title = 'Run scripts/install-host.bat (no server needed) or start pxpipe-bridge via npm run pxpipe-bridge.';
     return false;
   }
   async function loadSession() {
@@ -323,8 +439,9 @@
       if (saved.dir) {
         dir = saved.dir;
         const prefs = await loadPrefs(dir.name);
-        $('opt-gitignore').checked = prefs.gitignore ?? true; $('opt-tree').checked = prefs.tree ?? true; $('opt-pxpipe').checked = prefs.pxpipe ?? false;
+        $('opt-gitignore').checked = prefs.gitignore ?? true; $('opt-tree').checked = prefs.tree ?? true; $('opt-pxpipe').checked = prefs.pxpipe ?? false; $('opt-exec').checked = prefs.exec ?? false;
         if ($('opt-pxpipe').checked) checkPxpipeHealth();
+        if ($('opt-exec').checked) checkHostHealth();
         restoreSelection = prefs.selected || null;
         let access = 'prompt'; try { access = await dir.queryPermission({ mode: 'readwrite' }); } catch {}
         if (access === 'granted') {
@@ -558,6 +675,7 @@
   $('opt-gitignore').onchange = () => { if (dir) { savePrefs(dir.name); $('scan').click(); } };
   $('opt-tree').onchange = () => { if (dir) savePrefs(dir.name); refreshSteps(); };
   $('opt-pxpipe').onchange = () => { if (dir) savePrefs(dir.name); refreshSteps(); checkPxpipeHealth(); };
+  $('opt-exec').onchange = () => { if (dir) savePrefs(dir.name); checkHostHealth(); };
   $('auto-threshold').onchange = () => {
     const val = Number($('auto-threshold').value);
     if (store && Number.isFinite(val) && val > 0) store.set({ 'prefs:auto-threshold': val }).catch(() => {});
@@ -567,6 +685,28 @@
     if (store && Number.isFinite(val) && val >= 2) store.set({ 'prefs:auto-recover-delay': val }).catch(() => {});
   };
   async function pxpipeExport(files) {
+    // Prefer zero-server Native Messaging host when installed; fall back to HTTP bridge.
+    if (typeof chrome?.runtime?.connectNative === 'function' && hostInstalled !== false) {
+      const pageBuckets = [];
+      try {
+        const data = await hostRequest('export', { files: files.map(f => ({ path: f.path, content: f.content })) }, {
+          onEvent: ev => {
+            if (ev.event !== 'pageChunk') return;
+            const bucket = pageBuckets[ev.pageIndex] || (pageBuckets[ev.pageIndex] = {
+              name: ev.name, mimeType: ev.mimeType || 'image/png', parts: []
+            });
+            bucket.parts[ev.chunkIndex] = ev.data || '';
+          }
+        });
+        hostInstalled = true;
+        const pages = pageBuckets.filter(Boolean).map(b => ({
+          name: b.name, mimeType: b.mimeType, base64: b.parts.join('')
+        }));
+        return { ok: true, pages, factsheet: data.factsheet || '', stats: data.stats || {} };
+      } catch (e) {
+        if (!e.notInstalled && !/pxpipe/i.test(e.message)) throw e;
+      }
+    }
     let res;
     try {
       res = await fetch(PXPIPE_BRIDGE_URL + '/export', {
@@ -575,7 +715,7 @@
         body: JSON.stringify({ files: files.map(f => ({ path: f.path, content: f.content })) })
       });
     } catch {
-      throw Error('pxpipe bridge is not running. Start it with "npm run pxpipe-bridge" (or untick Compress with pxpipe).');
+      throw Error('pxpipe bridge is not running. Start it with "npm run pxpipe-bridge" (or install the Native host via scripts/install-host.bat).');
     }
     let data = null;
     try { data = await res.json(); } catch {}
@@ -606,7 +746,7 @@
   async function prepareContext() {
     const chosen = await loadAndVerifyChosen();
     const tree = buildWorkspaceTree();
-    const prompt = buildContext({ folder: dir.name, files: chosen, tree });
+    const prompt = buildContext({ folder: dir.name, files: chosen, tree, execEnabled: $('opt-exec').checked });
     if (bytes(prompt) > LIMIT) throw Error('Context including formatting exceeds 2 MB. Select fewer files.');
     return { chosen, prompt };
   }
@@ -849,19 +989,22 @@
     let tab = null;
     try { tab = await chatTab(); if (tab?.id) stopActiveIfRunning(tab.id); } catch {}
     await permission(); clearReview();
-    const { files, replyId, requests: asked = [], dirRequests: askedDirs = [] } = await agent('latest', { inventoryPaths: cachedInventoryPaths });
+    const { files, replyId, requests: asked = [], dirRequests: askedDirs = [], execRequests: askedExec = [] } = await agent('latest', { inventoryPaths: cachedInventoryPaths });
     await stageReplyFiles(files, replyId, tab?.id ?? null);
     const totalAsked = asked.length + askedDirs.length;
     if (totalAsked) await showRequests(asked, null, askedDirs, tab?.id ?? null);
+    if (askedExec.length) await showExecRequests(askedExec, tab?.id ?? null);
     const count = review.filter(f => f.check.checked).length, conflicts = review.filter(f => f.conflict).length, failed = review.filter(f => f.error).length;
     const askedLabel = askedDirs.length
       ? `${totalAsked} item${totalAsked === 1 ? '' : 's'}`
       : `${asked.length} file${asked.length === 1 ? '' : 's'}`;
     const askedNote = totalAsked ? ` The AI also asked to see ${askedLabel}; send them below.` : '';
-    if (failed) say(`${failed} edit${failed === 1 ? '' : 's'} couldn't be matched to the current file${count ? `; ${count} other change${count === 1 ? ' is' : 's are'} ready to save` : ''}. Open the file marked "edit failed" for details.` + askedNote, 'warn');
-    else if (conflicts) say(`${conflicts} file(s) changed since you shared context. Those files are blocked; send fresh context for them.` + askedNote);
-    else if (count) say(`Found ${count} changed file${count === 1 ? '' : 's'} in the latest reply. Check them below, then save.` + askedNote, 'ok');
-    else if (totalAsked) say(`The AI asked to see ${askedLabel}. Check the list below, then press Send requested files.`, 'ok');
+    const execNote = askedExec.length ? ` The AI also asked to run ${askedExec.length} command/code block${askedExec.length === 1 ? '' : 's'} below.` : '';
+    if (failed) say(`${failed} edit${failed === 1 ? '' : 's'} couldn't be matched to the current file${count ? `; ${count} other change${count === 1 ? ' is' : 's are'} ready to save` : ''}. Open the file marked "edit failed" for details.` + askedNote + execNote, 'warn');
+    else if (conflicts) say(`${conflicts} file(s) changed since you shared context. Those files are blocked; send fresh context for them.` + askedNote + execNote);
+    else if (count) say(`Found ${count} changed file${count === 1 ? '' : 's'} in the latest reply. Check them below, then save.` + askedNote + execNote, 'ok');
+    else if (totalAsked) say(`The AI asked to see ${askedLabel}. Check the list below, then press Send requested files.` + execNote, 'ok');
+    else if (askedExec.length) say(`The AI asked to run ${askedExec.length} command/code block${askedExec.length === 1 ? '' : 's'}. Review and click Run below.`, 'ok');
     else say('The latest AI files already match your folder. Nothing to save.');
   });
 
@@ -1008,7 +1151,7 @@
     }
     const totalCount = chosenFiles.length + chosenDirs.length;
     if (!totalCount) throw Error('Tick at least one requested item, or press Skip.');
-    const prompt = buildContext({ folder: dir.name, files: chosenFiles, dirs: chosenDirs, followUp: true });
+    const prompt = buildContext({ folder: dir.name, files: chosenFiles, dirs: chosenDirs, followUp: true, execEnabled: $('opt-exec').checked });
     if (bytes(prompt) > LIMIT) throw Error('The requested items exceed 2 MB. Untick some of them.');
     const result = targetTabId != null
       ? await agentOnTab(targetTabId, 'fill', { prompt, autoSend: autoResume })
@@ -1037,6 +1180,165 @@
       say(`Added ${totalCount} requested ${noun}${totalCount === 1 ? '' : 's'} to your chat draft. Send the message, then use Apply latest reply again.`, 'ok');
     }
   }
+  // ---- RUN_CMD / RUN_CODE execution requests -------------------------------
+  function clearExecRequests() {
+    execItems = [];
+    execTabId = null;
+    $('exec-list').replaceChildren();
+    $('exec-pane').hidden = true;
+  }
+  $('exec-dismiss').onclick = clearExecRequests;
+  $('exec-save-root').onclick = async () => {
+    if (!dir) return say('Link a project folder first.', 'warn');
+    const p = $('exec-root').value.trim();
+    try {
+      const data = await hostRequest('setRoot', { folder: dir.name, path: p });
+      hostInstalled = true;
+      hostRoots = data.roots || {};
+      say(p ? `Saved local path for "${dir.name}".` : `Cleared saved path for "${dir.name}".`, 'ok');
+    } catch (e) {
+      say(e.notInstalled ? 'Native host not installed. Run scripts/install-host.bat once.' : e.message, 'error');
+    }
+  };
+  async function showExecRequests(items = [], tabId = null) {
+    execItems = items.map(it => ({ ...it, running: false, result: null }));
+    execTabId = tabId;
+    if (dir && hostRoots[dir.name]) $('exec-root').value = hostRoots[dir.name];
+    else if (dir && hostInstalled !== false && typeof chrome?.runtime?.connectNative === 'function') {
+      try {
+        const data = await hostRequest('listRoots', {}, { timeoutMs: 4000 });
+        hostInstalled = true;
+        hostRoots = data.roots || {};
+        if (hostRoots[dir.name]) $('exec-root').value = hostRoots[dir.name];
+      } catch {}
+    }
+    const list = $('exec-list');
+    list.replaceChildren();
+    for (const item of execItems) {
+      const badge = h('span', { className: 'exec-badge', text: item.kind === 'code' ? item.lang.toUpperCase() : 'CMD' });
+      const titleText = item.kind === 'code'
+        ? `${item.code.split('\n')[0].slice(0, 72)}${item.code.includes('\n') ? ' …' : ''}`
+        : item.code;
+      const runBtn = h('button', { className: 'primary small', text: 'Run' });
+      const skipBtn = h('button', { className: 'small', text: 'Skip' });
+      const statusBadge = h('span', { className: 'exec-status', hidden: '' });
+      statusBadge.hidden = true;
+      const secretWarn = h('div', { className: 'exec-secret-warn', hidden: '', text: 'Warning: output matched a possible secret pattern. Review or redact before sending.' });
+      secretWarn.hidden = true;
+      const outArea = h('textarea', { className: 'exec-output', rows: 6, hidden: '', 'aria-label': 'Execution output preview' });
+      outArea.hidden = true;
+      const sendOutBtn = h('button', { className: 'primary small', hidden: '', text: 'Send output' });
+      sendOutBtn.hidden = true;
+      const sendResumeBtn = h('button', { className: 'small', hidden: '', text: 'Send & resume auto' });
+      sendResumeBtn.hidden = true;
+      const codePreview = h('pre', { className: 'exec-code', text: item.code });
+      const card = h('div', { className: 'exec-card' },
+        h('div', { className: 'exec-card-head' }, badge, h('code', { className: 'exec-summary', text: titleText }), statusBadge),
+        codePreview,
+        h('div', { className: 'exec-actions' }, runBtn, skipBtn),
+        secretWarn,
+        outArea,
+        h('div', { className: 'exec-actions' }, sendOutBtn, sendResumeBtn));
+
+      skipBtn.onclick = () => {
+        card.remove();
+        execItems = execItems.filter(x => x !== item);
+        if (!execItems.length) clearExecRequests();
+      };
+      runBtn.onclick = async () => {
+        if (item.running) {
+          try { await hostRequest('kill'); } catch {}
+          return;
+        }
+        const cwd = $('exec-root').value.trim();
+        if (dir && cwd && cwd !== hostRoots[dir.name]) {
+          try {
+            const saved = await hostRequest('setRoot', { folder: dir.name, path: cwd });
+            hostRoots = saved.roots || {};
+          } catch (e) {
+            say(e.notInstalled ? 'Native host not installed. Run scripts/install-host.bat once with your Chrome extension ID.' : e.message, 'error');
+            return;
+          }
+        }
+        item.running = true;
+        runBtn.textContent = 'Kill';
+        runBtn.className = 'small';
+        statusBadge.hidden = false;
+        statusBadge.textContent = 'running…';
+        statusBadge.removeAttribute('data-state');
+        try {
+          const res = await hostRequest('exec', {
+            kind: item.kind,
+            lang: item.lang,
+            command: item.kind === 'cmd' ? item.code : undefined,
+            code: item.kind === 'code' ? item.code : undefined,
+            folder: dir?.name || '',
+            cwd: cwd || undefined
+          });
+          hostInstalled = true;
+          item.result = res;
+          const ok = !res.timedOut && !res.killed && res.exitCode === 0;
+          statusBadge.textContent = res.timedOut ? `timed out · ${res.durationMs}ms`
+            : res.killed ? `killed · ${res.durationMs}ms`
+            : `exit ${res.exitCode} · ${res.durationMs}ms`;
+          statusBadge.setAttribute('data-state', ok ? 'ok' : 'fail');
+          const combined = buildExecResultPrompt({
+            kind: item.kind,
+            lang: item.lang,
+            code: item.code,
+            exitCode: res.exitCode,
+            durationMs: res.durationMs,
+            timedOut: res.timedOut,
+            killed: res.killed,
+            cwd: res.cwd,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            truncated: res.truncated
+          });
+          outArea.value = combined;
+          outArea.hidden = false;
+          secretWarn.hidden = !secret.test(combined);
+          sendOutBtn.hidden = false;
+          sendResumeBtn.hidden = false;
+          say(`Command finished (${statusBadge.textContent}). Review output below before sending.`, ok ? 'ok' : 'warn');
+        } catch (e) {
+          statusBadge.textContent = 'error';
+          statusBadge.setAttribute('data-state', 'fail');
+          say(e.notInstalled ? 'Native host not installed. Run scripts/install-host.bat once with your Chrome extension ID.' : e.message, 'error');
+        } finally {
+          item.running = false;
+          runBtn.textContent = 'Run again';
+          runBtn.className = 'primary small';
+        }
+      };
+      const sendOutput = async autoResume => {
+        const promptText = outArea.value.trim();
+        if (!promptText) return say('Output is empty.', 'warn');
+        if (bytes(promptText) > LIMIT) return say('Output exceeds 2 MB limit. Trim it first.', 'error');
+        try {
+          const targetTabId = execTabId ?? viewedTabId;
+          const fillRes = targetTabId != null
+            ? await agentOnTab(targetTabId, 'fill', { prompt: promptText, autoSend: autoResume, appendTaskMarker: false })
+            : await agent('fill', { prompt: promptText, autoSend: autoResume, appendTaskMarker: false });
+          if (autoResume && (fillRes?.sendFailed || !fillRes?.ok)) {
+            return say(fillRes?.error || 'Could not submit execution output.', 'error');
+          }
+          if (autoResume && targetTabId != null) {
+            await startSessionOnTab(targetTabId, { serveFiles: true, recoverErrors: $('auto-recover').checked, preserveCounters: true });
+          } else {
+            say('Added execution output to your chat draft.', 'ok');
+          }
+        } catch (e) {
+          say(e.message, 'error');
+        }
+      };
+      sendOutBtn.onclick = () => sendOutput(false);
+      sendResumeBtn.onclick = () => sendOutput(true);
+      list.append(card);
+    }
+    $('exec-pane').hidden = execItems.length === 0;
+  }
+
   action('send-requests', () => sendCheckedRequests({ autoResume: false }));
   action('send-requests-auto', () => sendCheckedRequests({ autoResume: true }));
   action('grab', async () => {
@@ -1440,7 +1742,8 @@
           stopSession(tabId, 'paused', errMsg, 'warn', { attention: 'paused' });
           return;
         }
-        if (st.draftNonEmpty) {
+        const draftIsResume = String(st.draftText || '').replace(/\s+/g, ' ').trim() === RESUME_PROMPT;
+        if (st.draftNonEmpty && !draftIsResume) {
           session.retryAt = 0;
           session.phase = 'Error — holding (unsent draft)';
           notifyView(tabId, `Error detected (${st.replyError}) — holding because chat box has unsent draft.`, 'warn', 'paused');
@@ -1487,6 +1790,14 @@
         if (isViewing(tabId)) updateAutoMeta();
         scheduleAutoPoll(session, runId);
         return;
+      }
+
+      // No error on this poll: a transient/stale error (e.g. tab in background, DOM mid-render) must not
+      // leave an elapsed countdown behind that would fire "continue" instantly on the next flicker.
+      if (session.retryAt || session.pendingErrorFp) {
+        session.retryAt = 0;
+        session.pendingErrorFp = '';
+        if (session.state === 'retry_countdown') session.state = 'polling';
       }
 
       // Standalone Auto-recover mode (no READ_FILE serving)
@@ -1573,6 +1884,22 @@
         stopSession(tabId, 'done', st.files?.length
           ? 'Wrap-up reply received and staged for review. Continuation prompt is ready below.'
           : 'Wrap-up reply received. Continuation prompt is ready below.', 'ok', { attention: 'handoff' });
+        return;
+      }
+
+      const execReqs = Array.isArray(st.execRequests) ? st.execRequests : [];
+      if (execReqs.length > 0) {
+        resetPendingDone(session);
+        resetPendingReq(session);
+        if (reqs.length > 0 || dirReqs.length > 0) {
+          const execClassified = await classifyRequests(reqs, dirReqs);
+          if (stale()) return;
+          session.requestsData = { asked: reqs, classified: execClassified, askedDirs: dirReqs };
+          if (isViewing(tabId)) await showRequests(reqs, execClassified, dirReqs, tabId);
+        }
+        if (isViewing(tabId)) await showExecRequests(execReqs, tabId);
+        session.handledReplies.add(fingerprint);
+        stopSession(tabId, 'paused', `Auto-serve paused: AI requested running ${execReqs.length} command/code block${execReqs.length === 1 ? '' : 's'}. Review and click Run below.`, 'warn', { attention: 'paused' });
         return;
       }
 
@@ -1677,7 +2004,7 @@
         return;
       }
 
-      const prompt = buildContext({ folder: dir.name, files: foundFiles, dirs: foundDirs, followUp: true, unavailable, unavailableDirs });
+      const prompt = buildContext({ folder: dir.name, files: foundFiles, dirs: foundDirs, followUp: true, unavailable, unavailableDirs, execEnabled: $('opt-exec').checked });
       if (bytes(prompt) > LIMIT) {
         session.requestsData = { asked: reqs, classified, askedDirs: dirReqs };
         if (isViewing(tabId)) await showRequests(reqs, classified, dirReqs, tabId);

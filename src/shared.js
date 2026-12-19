@@ -133,6 +133,57 @@
     }
     return dirs;
   }
-  const onlyRequests = text => { const lines = String(text).split('\n').filter(l => l.trim()); return lines.length > 0 && lines.every(l => REQUEST.test(l) || DIR_REQUEST.test(l)); };
-  Object.assign(promptFs, { fileRequests, dirRequests, dirPathCheck, parseRequestSpec, sliceLines, onlyRequests, LIMIT, FILE_LIMIT, SCAN_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, headerPath, validateFiles, parse });
+  const EXEC_CMD_REQUEST = /^\s*(?:[-*•]\s*)?[`"']?RUN_CMD:\s*(.+?)\s*$/i;
+  const EXEC_CODE_HEADER = /^\s*(?:\/\/|#|<!--|\/\*)\s*RUN_CODE:\s*([a-z0-9_+-]+)\s*(?:-->|\*\/)?\s*$|^\s*RUN_CODE:\s*([a-z0-9_+-]+)\s*$/i;
+  const EXEC_LANG_MAP = {
+    js: 'js', javascript: 'js', node: 'js', mjs: 'mjs', cjs: 'cjs',
+    py: 'python', python: 'python', python3: 'python',
+    ps: 'powershell', ps1: 'powershell', powershell: 'powershell',
+    sh: 'sh', bash: 'bash'
+  };
+  function normalizeExecLang(raw) {
+    const key = String(raw || '').trim().toLowerCase();
+    return EXEC_LANG_MAP[key] || null;
+  }
+  function execFingerprint(kind, lang, code) {
+    const key = `${kind}\0${lang}\0${String(code || '').trim()}`;
+    let hash = 2166136261;
+    for (let i = 0; i < key.length; i++) {
+      hash ^= key.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `${kind}:${lang}:${(hash >>> 0).toString(36)}`;
+  }
+  function cmdRequests(text, max = 10) {
+    const out = [], seen = new Set();
+    for (const line of String(text || '').replace(/\r\n/g, '\n').split('\n')) {
+      const m = line.match(EXEC_CMD_REQUEST);
+      let cmd = m?.[1]?.trim();
+      if (!cmd) continue;
+      // Strip matching outer backticks or quotes only when wrapping the whole command.
+      if (cmd.length >= 2 && ((cmd[0] === '`' && cmd.at(-1) === '`') || (cmd[0] === '"' && cmd.at(-1) === '"') || (cmd[0] === "'" && cmd.at(-1) === "'"))) {
+        cmd = cmd.slice(1, -1).trim();
+      }
+      if (!cmd) continue;
+      const fp = execFingerprint('cmd', 'cmd', cmd);
+      if (seen.has(fp)) continue;
+      seen.add(fp);
+      out.push({ kind: 'cmd', lang: 'cmd', code: cmd, fp });
+      if (out.length >= max) break;
+    }
+    return out;
+  }
+  function execCodeBlock(text) {
+    const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+    const first = lines[0] || '';
+    const m = first.match(EXEC_CODE_HEADER);
+    if (!m) return null;
+    const lang = normalizeExecLang(m[1] || m[2]);
+    if (!lang) return null;
+    const code = lines.slice(1).join('\n').trim();
+    if (!code || bytes(code) > FILE_LIMIT) return null;
+    return { kind: 'code', lang, code, fp: execFingerprint('code', lang, code) };
+  }
+  const onlyRequests = text => { const lines = String(text).split('\n').filter(l => l.trim()); return lines.length > 0 && lines.every(l => REQUEST.test(l) || DIR_REQUEST.test(l) || EXEC_CMD_REQUEST.test(l)); };
+  Object.assign(promptFs, { fileRequests, dirRequests, cmdRequests, execCodeBlock, normalizeExecLang, execFingerprint, dirPathCheck, parseRequestSpec, sliceLines, onlyRequests, LIMIT, FILE_LIMIT, SCAN_LIMIT, excluded, sensitive, secret, extension, bytes, pathKey, pathCheck, headerPath, validateFiles, parse });
 })();

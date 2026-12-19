@@ -7,7 +7,7 @@
   globalThis.promptFsAgent = true;
   const {
     LIMIT, bytes, headerPath, validateFiles, parse, deletePath,
-    detectLatestReply, filesFromReply, fileRequests, dirRequests,
+    detectLatestReply, filesFromReply, fileRequests, dirRequests, execRequestsFromScope,
     readTokenUsage, extractOriginalTask, extractLatestReplyText, extractRequestText, detectReplyError, detectReplyErrorInfo,
     estimateChatTokens, isGenerating
   } = globalThis.promptFs;
@@ -320,7 +320,12 @@
   async function fill(prompt, { autoSend = false, rejectNonEmptyDraft = false, appendTaskMarker = !autoSend, images = null } = {}) {
     const target = await resolveChatTarget(), textarea = target.matches('textarea');
     const draft = readBoxText(target);
-    if (rejectNonEmptyDraft && draft.trim()) return { ok: false, draftBlocked: true };
+    if (rejectNonEmptyDraft && draft.trim()) {
+      // A stale copy of our own prompt (pasted earlier but never sent) should just be submitted, not block.
+      const norm = t => String(t).replace(/\s+/g, ' ').trim();
+      if (autoSend && norm(draft) === norm(prompt)) return await submitChatBox(target);
+      return { ok: false, draftBlocked: true };
+    }
     // Rich editors (ProseMirror, Quill) turn newlines into paragraphs, so compare text with whitespace collapsed.
     // HTML <textarea> normalizes CRLF/CR line endings to LF on assignment, so normalize line endings when comparing.
     const same = textarea ? text => String(text).replace(/\r\n?/g, '\n') : text => String(text).replace(/\s+/g, ' ').trim();
@@ -406,10 +411,11 @@
     const reqText = extractRequestText(scope);
     const requests = fileRequests(reqText);
     const dirs = dirRequests ? dirRequests(reqText) : [];
+    const execRequests = execRequestsFromScope ? execRequestsFromScope(scope, reqText) : [];
     let files = [];
     try { files = filesFromReply(scope, { parse, headerPath, validateFiles, inventoryPaths }); }
-    catch (error) { if (!requests.length && !dirs.length) throw error; }
-    return { files, requests, dirRequests: dirs, replyId: replyIds.get(scope) };
+    catch (error) { if (!requests.length && !dirs.length && !execRequests.length) throw error; }
+    return { files, requests, dirRequests: dirs, execRequests, replyId: replyIds.get(scope) };
   }
 
   // Complete code blocks inside the current page selection, or the selected text.
@@ -473,6 +479,8 @@
     const tokenUsage = readTokenUsage(document) || { used: estimateChatTokens(document), limit: siteDefaultTokenLimit(), source: 'estimated' };
     const originalTask = extractOriginalTask(document);
     const draftNonEmpty = getDraftNonEmpty();
+    let draftText = '';
+    try { if (draftNonEmpty) draftText = readBoxText(chatTarget || availableChatBoxes()[0]).slice(0, 300); } catch {}
     let scope = null;
     let generating = false;
     let hasReply = false;
@@ -499,13 +507,15 @@
         replyFingerprint: '',
         requests: [],
         dirRequests: [],
+        execRequests: [],
         files: [],
         replyText: '',
         replyError: errMsg,
         replyErrorType: errType,
         originalTask,
         tokenUsage,
-        draftNonEmpty
+        draftNonEmpty,
+        draftText
       };
     }
     if (!replyIds.has(scope)) replyIds.set(scope, nextReplyId++);
@@ -513,13 +523,14 @@
     const reqText = extractRequestText(scope);
     const requests = fileRequests(reqText);
     const dirs = dirRequests ? dirRequests(reqText) : [];
-    const errInfo = (requests.length || dirs.length) ? null : detectReplyErrorInfo(scope, document, { sawGeneration });
+    const execRequests = execRequestsFromScope ? execRequestsFromScope(scope, reqText) : [];
+    const errInfo = (requests.length || dirs.length || execRequests.length) ? null : detectReplyErrorInfo(scope, document, { sawGeneration });
     let files = [];
     try { files = filesFromReply(scope, { parse, headerPath, validateFiles, inventoryPaths }); } catch {}
     const replyText = fullText.length <= 12000
       ? fullText
       : `${fullText.slice(0, 4000)}\n...\n${fullText.slice(-8000)}`;
-    const fpKeys = [...requests, ...dirs.map(d => 'DIR:' + d)];
+    const fpKeys = [...requests, ...dirs.map(d => 'DIR:' + d), ...execRequests.map(x => 'EXEC:' + x.fp)];
     return {
       generating,
       hasReply: true,
@@ -527,13 +538,15 @@
       replyFingerprint: fingerprintReply(fpKeys, fullText),
       requests,
       dirRequests: dirs,
+      execRequests,
       files,
       replyText,
       replyError: errInfo?.msg || '',
       replyErrorType: errInfo?.type || '',
       originalTask,
       tokenUsage,
-      draftNonEmpty
+      draftNonEmpty,
+      draftText
     };
   }
 

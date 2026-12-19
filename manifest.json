@@ -9,7 +9,8 @@
     "scripting",
     "clipboardWrite",
     "storage",
-    "sidePanel"
+    "sidePanel",
+    "nativeMessaging"
   ],
   "optional_host_permissions": [
     "https://aistudio.google.com/*",
