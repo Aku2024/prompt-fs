@@ -3250,6 +3250,133 @@ test('per-folder opt-auto-send-secrets allows possible-secret files/outputs in A
   assert.equal(h.get('opt-auto-send-secrets').checked, false);
 });
 
+test('Auto-serve stays armed across background tab access loss, transient RPC errors, hidden empty_turn, and stale onActivated', async () => {
+  const dir = new Directory('project', { 'a.js': 'export const a = 1;\n' });
+  const h = harness();
+  await h.link(dir);
+
+  let now = 5000000;
+  h.context.Date = class extends Date { static now() { return now; } };
+
+  const tab10 = { id: 10, url: 'https://aistudio.google.com/prompts/run10' };
+  const tab20 = { id: 20, url: 'https://aistudio.google.com/prompts/other20' };
+  let activeTab = tab10;
+  let resolveTab20 = null;
+  h.context.chrome.tabs.query = async () => [activeTab];
+  h.context.chrome.tabs.get = async id => {
+    if (id === 10) return tab10;
+    if (id === 20) return await new Promise(res => { resolveTab20 = () => res(tab20); });
+    throw Error('No tab: ' + id);
+  };
+
+  let mode = 'idle';
+  let transientFails = 0;
+  const fills = [];
+  const origExec = h.context.chrome.scripting.executeScript;
+  h.context.chrome.scripting.executeScript = async () => {
+    if (mode === 'access_lost') throw Error('Cannot access contents of the page. Extension manifest must request permission to access the respective host.');
+    return origExec();
+  };
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') {
+      if (mode === 'access_lost') throw Error('Could not establish connection.');
+      return { ok: true };
+    }
+    if (msg.type === 'fill') {
+      fills.push({ tabId, prompt: msg.prompt });
+      return { ok: true, sent: true };
+    }
+    if (msg.type === 'status') {
+      if (mode === 'rpc_fail') {
+        transientFails += 1;
+        throw Error('Could not establish connection. Receiving end does not exist.');
+      }
+      if (mode === 'hidden_empty') {
+        return {
+          generating: false, hasReply: true, replyId: 5, replyFingerprint: 'fp-hempty',
+          requests: [], dirRequests: [], ragRequests: [], execRequests: [], files: [],
+          replyText: '', replyError: 'Empty model response after stop', replyErrorType: 'retryable',
+          replyErrorSource: 'empty_turn', tabHidden: true,
+          tokenUsage: { used: 10000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+        };
+      }
+      if (mode === 'serve_a') {
+        return {
+          generating: false, hasReply: true, replyId: 6, replyFingerprint: 'fp-serve-a',
+          requests: ['a.js'], dirRequests: [], ragRequests: [], execRequests: [], files: [],
+          replyText: 'READ_FILE: a.js',
+          tokenUsage: { used: 12000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+        };
+      }
+      return {
+        generating: true, hasReply: false, replyId: null, replyFingerprint: '',
+        requests: [], dirRequests: [], ragRequests: [], execRequests: [], files: [],
+        replyText: '', tokenUsage: { used: 10000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+      };
+    }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  await startAuto(h);
+  assert.equal(h.get('auto-toggle').checked, true);
+
+  // 1) Background tab access loss keeps Auto-serve armed and wakes cleanly on tab activation.
+  mode = 'access_lost';
+  await h.context.promptFs.autoStep(10);
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, true, 'access loss in background must not uncheck Auto-serve');
+  assert.match(h.get('auto-meta').textContent, /Waiting for tab access/i);
+
+  mode = 'serve_a';
+  const scheduled = [];
+  h.context.setTimeout = (fn, ms) => { scheduled.push({ fn, ms }); return scheduled.length; };
+  for (const fn of h.tabListeners.activated) fn({ tabId: 10, windowId: null });
+  const wake = scheduled.find(x => x.ms === 50);
+  assert.ok(wake, 'returning to active session tab should wake throttled poll immediately');
+  wake.fn();
+  await tick(h);
+  assert.equal(fills.length, 1, 'pending READ_FILE should be served once tab access returns');
+  assert.match(fills[0].prompt, /FILE: a\.js/);
+  assert.equal(h.get('auto-toggle').checked, true);
+
+  // 2) Stale async tabs.get() resolution from a briefly focused supported tab must not steal the view.
+  for (const fn of h.tabListeners.activated) fn({ tabId: 20, windowId: null });
+  for (const fn of h.tabListeners.activated) fn({ tabId: 10, windowId: null });
+  assert.ok(resolveTab20);
+  resolveTab20();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, true, 'stale onActivated must not switch away and uncheck Auto-serve');
+
+  // 3) Transient RPC errors retry up to 3 times even with recoverErrors=false, then reset on recovery.
+  mode = 'rpc_fail';
+  for (let i = 1; i <= 3; i++) {
+    await h.context.promptFs.autoStep(10);
+    await tick(h);
+    assert.equal(h.get('auto-toggle').checked, true, `transient RPC error ${i}/3 must keep Auto-serve checked`);
+    assert.match(h.get('auto-meta').textContent, new RegExp(`retrying \\(${i}/3\\)`, 'i'));
+  }
+  mode = 'idle';
+  await h.context.promptFs.autoStep(10);
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, true);
+
+  // 4) Hidden-tab empty_turn uses 60s grace window instead of pausing at 16s.
+  mode = 'hidden_empty';
+  await h.context.promptFs.autoStep(10);
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, true);
+  now += 25000;
+  await h.context.promptFs.autoStep(10);
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, true, 'hidden tab empty_turn must stay armed past 15s');
+  assert.match(h.get('auto-meta').textContent, /Waiting for background tab reply/i);
+  now += 36000;
+  await h.context.promptFs.autoStep(10);
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, false, 'persistent hidden empty_turn pauses after 60s');
+  assert.match(h.status(), /Empty model response after stop/i);
+});
+
 (async () => {
   let failed = 0;
   for (const { name, fn } of tests) {
