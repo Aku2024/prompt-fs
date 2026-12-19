@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added optional Native Messaging host (`com.prompt_fs.host`, `scripts/prompt-fs-host.cjs`, `install-host.bat`/`uninstall-host.bat`) with the `nativeMessaging` permission for user-approved `RUN_CMD:` / `RUN_CODE:` local execution (ANSI stripping, middle truncation, 30 s default / 180 s max timeout, `EXEC_RESULT` round-trip) and chunked server-free `pxpipe` export (512 KB chunks). Guarded `tests/exec.test.cjs` so CI passes against the packaged extension ZIP, and gitignored locally generated `scripts/com.prompt_fs.host.json` and `scripts/prompt-fs-host.bat`.
+- Added 5-layer reply error detection (including Google AI Studio `(!)` / Material 3 red text after code execution while ignoring thoughts/code), **Auto-recover errors** (up to 10 retries with `"continue where you left off"`, works standalone without a folder), concurrent per-tab background sessions with attention pills, and `pxpipe` Unicode fixes.
+- Added bounded BFS lazy workspace scanning (triggers over 400 shareable files; caps at 3,000 indexed files, 3,000 directories, 50,000 entries, depth 20; 500 KB file limit, 25 MB eager scan budget), `LIST_DIR:` on-demand folder browsing (up to 200 entries), `READ_FILE: path:start-end` / `#Lstart-Lend` line ranges, Thought/non-request code-block filtering, path normalization, pre-send grace, fill-handoff, `pxpipe` health badge, and request settling after generation finishes.
+- Added **Auto-serve READ_FILE loop** (up to 100 rounds, tab pinning, secret/non-empty-draft/duplicate-loop guards, stop-while-busy), token threshold wrap-up (default `850`k) with **Fresh-chat continuation prompt**, and optional `pxpipe` HTTP bridge (`scripts/pxpipe-bridge.cjs`, `http://127.0.0.1:47822`).
+- Updated `README.md` to match current limits, permissions, features, scripts, and test counts.
 - Shortened the extension description to fit Chrome's 132-character limit and added a regression check.
 - Added `npm run package` to build a ZIP from the latest commit. CI checks the extracted extension with the same tests as the source.
 - Fixed: **Apply latest reply** couldn't find the AI reply on ChatGPT's late-2026 page, which no longer marks messages with `data-message-author-role`. It now also recognises the newer message markers, keeps the older ones, and reads code boxes that store each line separately with their line breaks intact.

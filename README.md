@@ -4,7 +4,7 @@
 
 A Chrome extension that connects AI chat sites to a local project folder.
 
-prompt-fs lives in Chrome's side panel next to your chat. Put project files into your chat draft, then review the AI's changes as red/green diffs and save them to your folder, with undo. No copy-pasting, API key, or local server is needed.
+prompt-fs lives in Chrome's side panel next to your chat. Put project files into your chat draft, then review the AI's changes as red/green diffs and save them to your folder, with undo. No copy-pasting, API key, or local server is needed for core use; optional local helpers add `pxpipe` image export and user-approved `RUN_CMD:` / `RUN_CODE:` execution.
 
 - **The chat site never gets your folder.** Folder access, undo history and backups stay in the extension's own side panel. Only a small helper runs in the chat tab, and it can only fill the message box and read replies.
 - **You review every change.** Diffs, blocking of files you edited since sharing, multi-batch undo, and backups you can download. Nothing is written until you click Save.
@@ -59,7 +59,7 @@ The yellow header shows the linked folder, and the line below it shows which cha
 
 ### 1. Link folder
 
-Choose your project in the browser's folder picker. Files listed in your `.gitignore` files (root and nested, including `!` exceptions) are skipped; untick **Skip .gitignore files** to list them anyway. Open **Files to share** and tick the files you want to include. Type in the filter box to find files, or use **All** and **None**. Files start unticked, files that look like they hold a key or password are marked **possible secret** and are never ticked by **All**, and your choices are remembered. **Rescan** reads the folder again. Each file shows an estimated token count, and step 2 shows the total for what you've ticked. After you've sent files once, **Changed** ticks only the files you've edited since, so a follow-up message stays small.
+Choose your project in the browser's folder picker. Files listed in your `.gitignore` files (root and nested, including `!` exceptions) are skipped; untick **Skip .gitignore files** to list them anyway. Open **Files to share** and tick the files you want to include. Type in the filter box to find files, or use **All** and **None**. Folders with more than 400 shareable files automatically switch to bounded breadth-first (BFS) lazy scanning (loading file contents on demand when ticked, previewed, or requested, up to 3,000 indexed files / 3,000 directories / 50,000 entries / 20 levels) so large multi-project workspaces stay responsive. Files start unticked, files that look like they hold a key or password are marked **possible secret** and are never ticked by **All**, and your choices are remembered. **Rescan** reads the folder again. Each file shows an estimated token count, and step 2 shows the total for what you've ticked. After you've sent files once, **Changed** ticks only the files you've edited since, so a follow-up message stays small.
 
 Your ticked files and options are remembered for each folder name, so linking the same project again later restores them. Only file paths are stored, never contents.
 
@@ -71,16 +71,20 @@ Rereads the ticked files and adds them to your existing chat draft, along with t
 
 Wait for the AI to finish, then click **Apply latest reply**. The panel reads code from the newest AI reply automatically; you do not need to copy, select, or paste it.
 
-If the AI needs to see a file you didn't share, it writes `READ_FILE: path` lines instead of guessing. The panel lists those files under **The AI asked to see these files** and checks each one first: files that exist are ticked, possible secrets start unticked, and sensitive files (`.env`, keys and so on), missing files and unsafe paths can't be sent. Click **Send requested files** to add them to your chat draft, then send the message and use **Apply latest reply** again. **Skip** drops the request. Nothing is read into the chat until you click.
+If the AI needs to see a file or folder you didn't share, it writes `READ_FILE: path` (optionally with a line range such as `:10-40` or `#L10-L40`) or `LIST_DIR: path` lines instead of guessing. The panel lists those requests under **The AI asked to see these files** and checks each one first: files that exist are ticked, possible secrets start unticked (always checked against the full file), and sensitive files (`.env`, keys and so on), missing files and unsafe paths can't be sent. Click **Send requested files** to add them to your chat draft, then send the message and use **Apply latest reply** again. **Skip** drops the request. Nothing is read into the chat until you click.
+
+If you also opt in to local command execution via the Native Messaging host (`com.prompt_fs.host`), replies containing `RUN_CMD:` or `RUN_CODE:` directives appear in the execution pane where you can review, run, kill, or dismiss them and send `EXEC_RESULT` back to the chat.
 
 Each file in the reply is listed as **new file**, **modified**, **unchanged** or **edited since sharing**, with a count of added and removed lines. Click a file to see its changes, with removed lines in red and added lines in green. Untick anything you don't want, then click **Save N files**. Files you edited after sharing them are blocked; **Discard** drops the whole reply.
 
-### Auto-serve `READ_FILE` loop and fresh-chat handoff
+### Auto-serve `READ_FILE` loop, Auto-recover errors, and concurrent tabs
 
-Below the three steps is an optional **Auto-serve READ_FILE loop** control. It is **off by default**, never stays active across panel reloads, and **never** writes AI code edits to disk automatically — saving files always requires your review and click in the review pane.
+Below the three steps are optional automation controls. They are **off by default**, never stay active across panel reloads, and **never** write AI code edits to disk automatically — saving files always requires your review and click in the review pane.
 
-- **Automatic file serving:** When you tick **Auto-serve READ_FILE loop**, prompt-fs pins the current chat tab and polls for finished replies. Whenever the AI replies with `READ_FILE:` lines, prompt-fs reads safe requested files, pastes them into the chat box, and submits the message automatically until the AI stops requesting files (staging any final file edits in the review pane) or completes a prose-only reply.
-- **Safety guards and pauses:** Auto-serve pauses immediately and hands control back to you if a requested file looks like a **possible secret** (opening the request list for manual review), if the chat box already contains unsent draft text, if the AI requests the exact same file set twice in a row, after 25 auto-served rounds, if the combined prompt exceeds 2 MB, or if the pinned chat tab closes or navigates to an unsupported site. Press **Stop auto** at any time to halt immediately.
+- **Automatic file and directory serving:** When you tick **Auto-serve READ_FILE loop**, prompt-fs pins the current chat tab and polls for finished replies (every 1.5 s, settling requests after generation finishes so mid-stream truncated paths are never sent early). Whenever the AI replies with `READ_FILE:` or `LIST_DIR:` lines, prompt-fs reads safe requested items, pastes them into the chat box (with a brief pre-send grace window), and submits the message automatically until the AI stops requesting items (staging any final file edits in the review pane) or completes a prose-only reply.
+- **Safety guards and pauses:** Auto-serve pauses immediately and hands control back to you if a requested file looks like a **possible secret** (opening the request list for manual review), if the chat box already contains unsent draft text (unless it already matches the exact prompt being auto-sent), if the AI requests the exact same set twice in a row, after 100 auto-served rounds, if the combined prompt exceeds 2 MB, or if the pinned chat tab closes or navigates to an unsupported site. Press **Stop auto** at any time to halt immediately.
+- **Auto-recover errors:** Detects reply errors (including Google AI Studio error states such as `(!)` / Material 3 red text after code execution, while ignoring thoughts and code blocks), waits a retry delay, and sends `"continue where you left off"` up to 10 times. Works standalone even without a linked folder.
+- **Concurrent per-tab sessions:** Multiple chat tabs can run independent background sessions with isolated state and attention pills so switching tabs does not clobber another tab's progress.
 - **Token threshold & 1M-token wrap-up:** The panel reads the chat page's live token counter (for example on Google AI Studio) or falls back to an estimated token count. When the next reply would reach your threshold (default `850`k tokens, adjustable in thousands), prompt-fs stops serving new files, tells the AI to finish the original task with what it already has, and asks for a `HANDOFF_STATE:` summary if work remains.
 - **Fresh-chat continuation prompt:** After the wrap-up reply arrives (or anytime you click **Fresh-chat prompt**), prompt-fs opens **Fresh-chat continuation prompt** with a copy-pastable prompt containing the original task, files already shared in the session, any deferred `READ_FILE:` requests, the `HANDOFF_STATE:` summary, and the `prompt-fs` reply-format reminder so you can continue seamlessly in a fresh chat window.
 
@@ -118,13 +122,30 @@ DELETE: src/old.js
 
 Deletions appear in the review list in red and can be undone like any other change.
 
-**Ask to see a file** (when the AI needs a file you didn't share):
+**Ask to see a file or folder** (when the AI needs files or directories you didn't share):
 
 ```text
 READ_FILE: src/utils/date.js
+READ_FILE: src/utils/date.js:10-40
+LIST_DIR: src/components
 ```
 
-One line per file, up to 20 per reply. You decide whether to send them; see step 3.
+One line per request, up to 20 files and 20 folders per reply. Line ranges (`:start-end`, `:start`, `#Lstart-Lend`) send numbered slices while still checking the full file for secrets and keeping it as the conflict baseline. `LIST_DIR:` lists up to 200 non-ignored, non-sensitive entries (use `.` for the project root). Requests inside AI Studio Thought blocks and non-request code blocks are ignored, and Windows backslashes, leading slashes and trailing annotations are normalized. You decide whether to send them; see step 3.
+
+**Optional local execution** (only advertised when you opt in and install the Native Messaging host `com.prompt_fs.host` with `scripts/install-host.bat`):
+
+```text
+RUN_CMD: npm test
+```
+
+```js
+// RUN_CODE: js
+console.log(2 + 2);
+```
+
+Supported `RUN_CODE:` languages: `js`/`javascript`/`node`/`mjs`/`cjs`, `py`/`python`/`python3`, `ps`/`ps1`/`powershell`, `sh`, `bash`. Commands run only inside your mapped project root with a default 30 s timeout (max 180 s), ANSI stripping, and 40,000-character middle truncation.
+
+**Optional `pxpipe` image export:** Share files as rendered PNG pages either through the native host (`com.prompt_fs.host`, no background server needed, chunked at 512 KB) or the optional local HTTP bridge (`npm run pxpipe-bridge`, `http://127.0.0.1:47822`).
 
 `FILE:` headers can also be written as comments, such as `// FILE: src/main.js`, `# FILE: script.py` or `<!-- FILE: index.html -->`, and paths may contain spaces and hyphens. A JSON manifest is also accepted:
 
@@ -163,9 +184,10 @@ Writes are sequential rather than one atomic filesystem transaction. Browser fol
 | `sidePanel` | Show prompt-fs in Chrome's side panel. |
 | `clipboardWrite` | Provide the optional **Copy files to clipboard** fallback. |
 | `storage` | Remember ticked file paths and options per folder. |
+| `nativeMessaging` | Optional: talk to the local `com.prompt_fs.host` helper for user-approved `RUN_CMD:` / `RUN_CODE:` execution and server-free `pxpipe` export. |
 | Optional: the supported chat sites | Only if you press **Allow on AI chats**: reach those chat tabs after a reload without clicking the icon again. |
 
-The extension does not run on websites by itself, and it makes no network requests. It has no backend, analytics, or API-key requirement. Folder access is granted through the browser's folder picker to the extension's side panel, not to the chat site. The saved session (folder access, last-shared file contents and undo history) is kept in the extension's own IndexedDB, which chat sites cannot read.
+The extension does not run on websites by itself, and it makes no remote network requests. It has no cloud backend, analytics, or API-key requirement. Optional local-only integrations talk exclusively to your own machine (`com.prompt_fs.host` over stdio Native Messaging, or `http://127.0.0.1:47822` for `pxpipe`). Folder access is granted through the browser's folder picker to the extension's side panel, not to the chat site. The saved session (folder access, last-shared file contents and undo history) is kept in the extension's own IndexedDB, which chat sites cannot read.
 
 Selected code is inserted into the chat's editor. The chat site may save drafts, and sending the message sends that content to the company running that chat (Google, OpenAI, Anthropic and so on). Check your selections before adding context. Common sensitive filenames are excluded and possible secrets are flagged, but detection is a heuristic, not a guarantee. `.gitignore` support covers the common pattern forms but is not a full git implementation; check the list before sending.
 
@@ -177,10 +199,10 @@ Recovery downloads can contain private source code. Keep those files out of publ
 - Chat sites change their page structure. If automatic fetching stops working, use the fallback under **More tools** and report the page behavior.
 - Context filling supports textareas and compatible rich text editors. Use **More tools → Choose chat box** if several editors are found, or **Copy files to clipboard** if the site rejects generated input.
 - Only UTF-8 text files are supported. Binary content is refused.
-- Up to 200 KB per file, 2 MB per response/context, and 100 file updates per batch.
-- Scanning stops at 10,000 entries or 20 directory levels.
+- Up to 500 KB per file, 25 MB eager scan budget, 2 MB per response/context, and 100 file updates per batch.
+- Folders with more than 400 shareable files scan breadth-first in lazy mode, capped at 3,000 indexed files, 3,000 directories, 50,000 entries, or 20 directory levels. **Select All** caps uninspected lazy hydration at 300 files.
 - Recovery history retains up to 20 batches or 20 MB of original/proposed contents. At the limit, download backups, then use **Forget folder and history** to start fresh.
-- No background auto-save or automatic execution of generated code is provided. Auto-serve only submits requested project files when explicitly enabled; files are only written or deleted when you review and save that change.
+- No background auto-save or unprompted execution of generated code is provided. Auto-serve only submits requested project files/directories when explicitly enabled; `RUN_CMD:` / `RUN_CODE:` only runs when explicitly enabled and triggered via the optional Native Messaging host (`com.prompt_fs.host`); files are only written or deleted when you review and save that change.
 
 ## Development
 
@@ -201,7 +223,8 @@ src/edits.js        SEARCH/REPLACE edit blocks and DELETE headers
 src/context.js      .gitignore rules, folder tree, token estimates, shared instructions
 src/diff.js         Line diff for reviewing changes
 icons/              Extension icons
-tests/              Regression checks using simulated files
+scripts/            Optional local helpers (Native Messaging host and pxpipe HTTP bridge; excluded from extension ZIP)
+tests/              Regression checks using simulated files and host helpers
 .github/workflows/  Runs the tests on every push and pull request
 ```
 
@@ -211,7 +234,7 @@ Run the packaged tests with Node.js and npm:
 npm test
 ```
 
-Node.js 20 or newer is needed only for development tests; installation and normal use need no Node.js or package installation. The included tests run 53 regression checks (the side panel and chat helper together, with simulated files, chat page and browser storage) and six extension-package checks.
+Node.js 20 or newer is needed only for development tests and optional local helpers (`pxpipe` bridge / Native Messaging host); installation and normal use need no Node.js or package installation. The included tests run 66 bridge regression checks (the side panel and chat helper together, with simulated files, chat page and browser storage), 4 execution/host checks (the host helper test skips automatically when running against the packaged ZIP), and 6 extension-package checks.
 
 The side panel was also tested with the real extension loaded in Chromium, against a simulated ChatGPT page and a real browser-private folder: linking, sending, applying an edit and a deletion, reloading the panel, undoing, reconnecting after the chat tab reloaded, and the no-access message. The native folder-picker dialog and the toolbar click itself still need a manual check in your Chrome.
 
