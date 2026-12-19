@@ -87,6 +87,7 @@
       autoSawGenerating: false,
       sectorNum: 1,
       triedModels: new Set(),
+      triedOverflowUrls: new Set(),
       currentModel: '',
       lastGenProgressKey: '',
       lastGenProgressAt: 0,
@@ -173,7 +174,9 @@
     tabAutoReload: { def: true, bool: true },
     quotaAutoSwitch: { def: true, bool: true },
     quotaAutoWaitReset: { def: false, bool: true },
-    quotaFallbackModels: { def: 'Gemini 4 Neon, Gemini 4 Hydrogen, Gemini Neon, Gemini Hydrogen', text: true }
+    quotaFallbackModels: { def: 'Gemini 4 Neon, Gemini 4 Hydrogen, Gemini Neon, Gemini Hydrogen', text: true },
+    quotaAutoOverflowUrl: { def: true, bool: true },
+    overflowChatUrls: { def: '', textarea: true, maxLen: 2000, placeholder: 'https://aistudio.google.com/u/1/prompts/new_chat' }
   };
   const defaultSettings = () => Object.fromEntries(Object.entries(SETTINGS_SPEC).map(([k, s]) => [k, s.def]));
   function normalizeSettings(raw) {
@@ -182,7 +185,7 @@
       const v = raw?.[k];
       if (s.profile) { if (COLAB_PROFILE_LIST.includes(v)) out[k] = v; continue; }
       if (s.bool) { if (typeof v === 'boolean') out[k] = v; continue; }
-      if (s.text) { if (typeof v === 'string') out[k] = v.trim().slice(0, 400); continue; }
+      if (s.text || s.textarea) { if (typeof v === 'string') out[k] = v.trim().slice(0, s.maxLen || 400); continue; }
       const n = Math.round(Number(v));
       if (v !== '' && v != null && Number.isFinite(n)) {
         // Legacy values (e.g. stored minAttempts=1 from earlier builds) are clamped up to new floor (5).
@@ -229,6 +232,8 @@
       ? h('select', {}, ...COLAB_PROFILE_LIST.map(p => h('option', { value: p, text: p })))
       : spec.bool
       ? h('input', { type: 'checkbox' })
+      : spec.textarea
+      ? h('textarea', { rows: '3', placeholder: spec.placeholder || '' })
       : spec.text
       ? h('input', { type: 'text' })
       : h('input', { type: 'number', min: String(spec.min), max: String(spec.max), step: '1' });
@@ -242,6 +247,9 @@
       input.onchange = () => updateSetting(key, input.value);
     }
     settingInputs[key] = input;
+    if (spec.textarea) {
+      return h('label', { className: 'set-row set-row-stack', title: title || '' }, h('span', { className: 'set-label', text: label }), input);
+    }
     return h('label', { className: 'set-row', title: title || '' }, h('span', { className: 'set-label', text: label }), input, h('span', { className: 'set-unit', text: unit || '' }));
   }
   const colabDotEl = h('span', { id: 'colab-dot', className: 'colab-dot', 'data-state': 'gray', 'aria-hidden': 'true' });
@@ -272,9 +280,16 @@
   colabBarEl.hidden = true;
   const handoffPaneEl = h('div', { id: 'handoff-pane', hidden: '' },
     h('h2', { text: 'Fresh-chat continuation prompt' }),
+    h('input', {
+      id: 'handoff-target-url',
+      type: 'url',
+      placeholder: 'Optional target chat URL (e.g. another AI Studio account /u/1/ or chat tab)',
+      'aria-label': 'Target chat URL'
+    }),
     h('textarea', { id: 'handoff-prompt', 'aria-label': 'Fresh-chat continuation prompt' }),
     h('div', { className: 'review-actions' },
-      h('button', { id: 'launch-fresh-chat', className: 'primary', text: 'Open fresh chat & resume' }),
+      h('button', { id: 'launch-fresh-chat', className: 'primary', text: 'Open URL & resume' }),
+      h('button', { id: 'resume-here-handoff', className: 'small', text: 'Fill & start auto here' }),
       h('button', { id: 'copy-handoff', className: 'small', text: 'Copy continuation prompt' }),
       h('button', { id: 'fill-handoff', className: 'small', text: 'Fill into chat' }),
       h('button', { id: 'close-handoff', text: 'Dismiss' })));
@@ -396,6 +411,8 @@
       settingRow('tabAutoReload', 'Auto-reload crashed/hung tab', '', 'Automatically reload a crashed (RESULT_CODE_HUNG) or unresponsive chat tab and resume without replaying already-executed commands.'),
       settingRow('quotaAutoSwitch', 'Auto-switch model on daily quota', '', 'On AI Studio daily quota errors, switch to the next untried non-paid fallback model instead of looping on an exhausted model.'),
       settingRow('quotaFallbackModels', 'Quota fallback models', '', 'Comma-separated non-paid model names to try in order on AI Studio (Paid/API-key options are always skipped).'),
+      settingRow('quotaAutoOverflowUrl', 'Auto-rotate overflow URL on quota', '', 'When in-page fallback models hit daily quota, automatically open the next untried URL from the overflow queue below and keep Colab alive.'),
+      settingRow('overflowChatUrls', 'Overflow fresh-quota chat URLs (newline or comma separated)', '', 'Supported HTTPS chat URLs (e.g. another AI Studio account /u/1/ or ?authuser=2, or another chat provider). Tried in order when daily quota is exhausted.'),
       settingRow('quotaAutoWaitReset', 'Wait & resume when quota resets', '', 'If all fallback models hit daily quota and a reset duration is shown, hold in quota_wait and auto-resume after reset.'),
       settingRow('maxErrorRetries', 'Max error retries', 'times'),
       settingRow('maxAutoRounds', 'Max auto-serve rounds', 'rounds'),
@@ -621,7 +638,8 @@
     invalidateColabStatus();
     $('exec-root').value = ''; clearExecRequests();
     gitAutoState = null; renderGitAutoBar();
-    handoffTabId = null; $('handoff-pane').hidden = true; $('handoff-prompt').value = '';
+    savedSectorHandoff = null; updateResumeSectorBtn();
+    handoffTabId = null; $('handoff-pane').hidden = true; $('handoff-prompt').value = ''; $('handoff-target-url').value = '';
     $('files').replaceChildren(); $('source').value = ''; $('folder-name').textContent = '';
     updateAutoMeta(); renderSessionStrip(); updateContextLabel(); say('Folder and history forgotten. Link a folder to start again.', 'info');
   });
@@ -912,6 +930,7 @@
       }
       if (history.some(batch => batch.state === 'recovery')) say('A save was interrupted last time. Open More tools and use Undo last batch, or download backups.', 'warn');
     }
+    await loadSavedHandoff(dir?.name);
     updateUndoLabel(); refreshSteps(); updateChatState();
   }
 
@@ -1499,6 +1518,7 @@
       chrome.tabs.get(info.tabId).then(t => {
         if (t?.url && sites.isSupported(t.url)) syncPanelToTab(info.tabId);
       }).catch(() => {});
+      void loadSavedHandoff(dir?.name || undefined);
     });
     chrome.tabs.onUpdated.addListener((id, change) => {
       if (change.url || change.status === 'complete') updateChatState();
@@ -1537,6 +1557,7 @@
   if (typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;
+      void loadSavedHandoff(dir?.name || undefined);
       for (const s of sessions.values()) {
         if ((s.state === 'polling' || s.state === 'awaiting_wrap_up' || s.state === 'retry_countdown') && !s.inFlight) {
           scheduleAutoPoll(s, s.runId, 50);
@@ -3239,35 +3260,82 @@
     } catch {}
   }
   let savedSectorHandoff = null;
+  function normalizeSupportedChatUrl(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    if (!sites.isSupported(trimmed)) return null;
+    try {
+      const u = new URL(trimmed);
+      u.hash = '';
+      return u.href;
+    } catch {
+      return null;
+    }
+  }
+  function parseOverflowChatUrls(raw) {
+    const seen = new Set();
+    const out = [];
+    for (const part of String(raw || '').split(/[\r\n,]+/)) {
+      const norm = normalizeSupportedChatUrl(part);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    }
+    return out;
+  }
+  function pickNewerHandoff(a, b) {
+    const valid = x => x && typeof x.promptText === 'string' && x.promptText.trim();
+    if (!valid(a)) return valid(b) ? b : null;
+    if (!valid(b)) return a;
+    const ta = Date.parse(a.createdAt || '') || 0;
+    const tb = Date.parse(b.createdAt || '') || 0;
+    return tb > ta ? b : a;
+  }
   function updateResumeSectorBtn() {
-    if (!savedSectorHandoff || !dir || savedSectorHandoff.folder !== dir.name) {
+    if (!savedSectorHandoff || (dir && savedSectorHandoff.folder !== dir.name)) {
       resumeSectorBtn.hidden = true;
       return;
     }
     const sec = savedSectorHandoff.sectorNum || 2;
+    const folderNote = savedSectorHandoff.folder ? `${savedSectorHandoff.folder} · ` : '';
     resumeSectorBtn.textContent = `Resume Sector ${sec}`;
-    resumeSectorBtn.title = `Open saved Sector ${sec} continuation prompt (${savedSectorHandoff.reason || 'handoff'})`;
+    resumeSectorBtn.title = `Open saved Sector ${sec} continuation prompt (${folderNote}${savedSectorHandoff.reason || 'handoff'})`;
     resumeSectorBtn.hidden = false;
   }
   async function loadSavedHandoff(folderName = dir?.name) {
-    savedSectorHandoff = null;
+    let localRec = null;
     if (store && folderName) {
       try {
         const key = handoffStorageKey(folderName);
         const rec = (await store.get(key))?.[key];
-        if (rec && typeof rec.promptText === 'string' && rec.promptText.trim()) savedSectorHandoff = rec;
+        if (rec && typeof rec.promptText === 'string' && rec.promptText.trim()) localRec = rec;
       } catch {}
     }
+    let hostRec = null;
+    if (typeof chrome?.runtime?.connectNative === 'function' && hostInstalled !== false) {
+      try {
+        const res = await hostRequest('handoffLoad', folderName ? { folder: folderName } : {}, { timeoutMs: 3000, silent: true });
+        if (res?.handoff && typeof res.handoff.promptText === 'string' && res.handoff.promptText.trim()) {
+          hostRec = res.handoff;
+        }
+      } catch {}
+    }
+    savedSectorHandoff = pickNewerHandoff(localRec, hostRec);
     updateResumeSectorBtn();
     return savedSectorHandoff;
   }
   async function persistSectorHandoff(pkg) {
     savedSectorHandoff = pkg;
     updateResumeSectorBtn();
-    if (!store || !pkg?.folder) return;
-    try { await store.set({ [handoffStorageKey(pkg.folder)]: pkg }); } catch {}
+    if (store && pkg?.folder) {
+      try { await store.set({ [handoffStorageKey(pkg.folder)]: pkg }); } catch {}
+    }
+    if (typeof chrome?.runtime?.connectNative === 'function' && hostInstalled !== false) {
+      try { await hostRequest('handoffSave', { handoff: pkg }, { timeoutMs: 4000, silent: true }); } catch {}
+    }
   }
-  function openHandoffPane({ folder, originalTask, sentFiles: filesList, pendingRequests, latestReplyText, usedTokens, limitTokens, sectorNum = 1, quotaNote = '', reason = 'wrap_up' }, tabId = null) {
+  function openHandoffPane({ folder, originalTask, sentFiles: filesList, pendingRequests, latestReplyText, usedTokens, limitTokens, sectorNum = 1, quotaNote = '', reason = 'wrap_up', sourceUrl = '', targetUrl = '' }, tabId = null) {
     const ownedColab = (colabState?.sessions || []).find(cs => cs.owned);
     const promptText = buildContinuationPrompt({
       folder,
@@ -3285,8 +3353,10 @@
       execEnabled: $('opt-exec')?.checked ?? false,
       ragEnabled: $('opt-rag')?.checked ?? false
     });
+    const normSourceUrl = normalizeSupportedChatUrl(sourceUrl) || '';
+    const normTargetUrl = normalizeSupportedChatUrl(targetUrl) || '';
     const s = tabId != null ? sessions.get(tabId) : null;
-    if (s) s.handoffData = { promptText, sectorNum };
+    if (s) s.handoffData = { promptText, sectorNum, targetUrl: normTargetUrl };
     if (folder) {
       void persistSectorHandoff({
         version: 1,
@@ -3298,11 +3368,14 @@
         branch: gitAutoState?.isAutoBranch ? gitAutoState.branch : '',
         commitCount: gitAutoState?.isAutoBranch ? (Number(gitAutoState.autoCommitCount) || 0) : 0,
         originalTask: String(originalTask || '').slice(0, 2000),
-        promptText
+        promptText,
+        sourceUrl: normSourceUrl,
+        targetUrl: normTargetUrl
       });
     }
     if (tabId == null || isViewing(tabId) || viewedTabId == null) {
       $('handoff-prompt').value = promptText;
+      if (normTargetUrl) $('handoff-target-url').value = normTargetUrl;
       $('handoff-pane').hidden = false;
       handoffTabId = tabId;
     }
@@ -3346,10 +3419,7 @@
     }
     throw Error('Timed out waiting for chat tab to become ready.');
   }
-  async function launchFreshChatWithPrompt({ promptText, sourceTabHost = '', nextSectorNum = 2, autoServe = true, autoRecover = true, triedModels = null, originalTask = '', preferredModel = '' }) {
-    if (typeof chrome?.tabs?.create !== 'function') {
-      throw Error('Opening fresh tabs is unavailable in this browser context.');
-    }
+  async function launchFreshChatWithPrompt({ promptText, sourceTabHost = '', targetUrl = '', nextSectorNum = 2, autoServe = true, autoRecover = true, triedModels = null, triedOverflowUrls = null, originalTask = '', preferredModel = '' }) {
     let host = sourceTabHost;
     if (!host) {
       try {
@@ -3357,11 +3427,38 @@
         if (cur?.url) host = new URL(cur.url).hostname;
       } catch {}
     }
-    const freshUrl = sites.freshChatUrl?.(host) || 'https://aistudio.google.com/prompts/new_chat';
-    const newTab = await chrome.tabs.create({ url: freshUrl, active: true });
+    const rawTarget = String(targetUrl || '').trim();
+    let targetNorm = '';
+    if (rawTarget) {
+      targetNorm = normalizeSupportedChatUrl(rawTarget);
+      if (!targetNorm) throw Error('Target chat URL must be a supported HTTPS AI chat URL.');
+    }
+    const destinationUrl = targetNorm || sites.freshChatUrl?.(host) || 'https://aistudio.google.com/prompts/new_chat';
+    let targetHost = host;
+    try { targetHost = new URL(destinationUrl).hostname; } catch {}
+
+    let newTab = null;
+    if (targetNorm && typeof chrome?.tabs?.query === 'function') {
+      try {
+        const existingTabs = await chrome.tabs.query({ currentWindow: true });
+        const match = (existingTabs || []).find(t => t?.id && t.url && normalizeSupportedChatUrl(t.url) === targetNorm);
+        if (match) {
+          if (typeof chrome?.tabs?.update === 'function') {
+            try { await chrome.tabs.update(match.id, { active: true }); } catch {}
+          }
+          newTab = match;
+        }
+      } catch {}
+    }
+    if (!newTab) {
+      if (typeof chrome?.tabs?.create !== 'function') {
+        throw Error('Opening fresh tabs is unavailable in this browser context.');
+      }
+      newTab = await chrome.tabs.create({ url: destinationUrl, active: true });
+    }
     if (!newTab?.id) throw Error('Could not open a fresh chat tab.');
     const { tab } = await waitForTabReady(newTab.id, 30_000);
-    if (preferredModel && host === 'aistudio.google.com') {
+    if (preferredModel && targetHost === 'aistudio.google.com') {
       try { await agentOnTab(tab.id, 'switchModel', { candidates: [preferredModel], triedModels: [] }, tab, { rpcTimeoutMs: 6000 }); } catch {}
     }
     const outbound = withColabGuidance(promptText);
@@ -3378,6 +3475,8 @@
         ns.justStarted = false;
         if (originalTask) ns.lastOriginalTask = originalTask;
         if (triedModels) for (const m of triedModels) ns.triedModels.add(m);
+        if (triedOverflowUrls) for (const u of triedOverflowUrls) ns.triedOverflowUrls.add(u);
+        if (targetNorm) ns.triedOverflowUrls.add(targetNorm);
         if (isViewing(tab.id)) updateAutoMeta();
       }
     }
@@ -3467,7 +3566,7 @@
     if (nextTabId == null || nextTabId === viewedTabId) return;
     const prev = activeSession();
     if (prev && handoffTabId === viewedTabId && !$('handoff-pane').hidden) {
-      prev.handoffData = { promptText: $('handoff-prompt').value };
+      prev.handoffData = { ...(prev.handoffData || {}), promptText: $('handoff-prompt').value, targetUrl: $('handoff-target-url').value };
     }
     if (prev && execTabId === prev.tabId && execItems.length) {
       prev.execData = {
@@ -3497,6 +3596,7 @@
     }
     if (next?.handoffData) {
       $('handoff-prompt').value = next.handoffData.promptText || '';
+      $('handoff-target-url').value = next.handoffData.targetUrl || '';
       $('handoff-pane').hidden = false;
       handoffTabId = nextTabId;
     }
@@ -3690,8 +3790,22 @@
           }
           const resetMs = Number(st.replyErrorResetMs) || 0;
           const resetNote = resetMs > 0 ? ` (resets in ~${formatWaitDuration(resetMs)})` : '';
+          let curTabUrl = '';
+          try {
+            const curTab = typeof chrome?.tabs?.get === 'function' ? await chrome.tabs.get(tabId) : null;
+            if (curTab?.url) curTabUrl = curTab.url;
+          } catch {}
+          if (stale()) return;
+          const curNormUrl = normalizeSupportedChatUrl(curTabUrl);
+          if (curNormUrl) session.triedOverflowUrls.add(curNormUrl);
+          const overflowList = parseOverflowChatUrls(gset.overflowChatUrls);
+          const nextOverflowUrl = (session.recoverErrors && gset.quotaAutoOverflowUrl)
+            ? (overflowList.find(u => !session.triedOverflowUrls.has(u)) || '')
+            : '';
+          const nextSector = (session.sectorNum || 1) + 1;
+          let handoffPromptText = '';
           if (dir) {
-            openHandoffPane({
+            handoffPromptText = openHandoffPane({
               folder: dir.name,
               originalTask: st.originalTask || session.lastOriginalTask,
               sentFiles: getAllSentFiles(session),
@@ -3699,12 +3813,36 @@
               latestReplyText: st.replyText || session.lastReplyText,
               usedTokens: tokenUsage.used,
               limitTokens: tokenUsage.limit || DEFAULT_TOKEN_LIMIT,
-              sectorNum: (session.sectorNum || 1) + 1,
+              sectorNum: nextSector,
               quotaNote: `Paused due to model daily quota${resetNote}. Resume on another account/model or after quota resets.`,
-              reason: 'quota_exhausted'
+              reason: nextOverflowUrl ? 'quota_overflow' : 'quota_exhausted',
+              sourceUrl: curNormUrl || curTabUrl,
+              targetUrl: nextOverflowUrl
             }, tabId);
           }
           if (fingerprint) { session.handledReplies.add(fingerprint); void persistHandledReply(fingerprint); }
+          if (nextOverflowUrl && handoffPromptText) {
+            session.triedOverflowUrls.add(nextOverflowUrl);
+            try {
+              const newTab = await launchFreshChatWithPrompt({
+                promptText: handoffPromptText,
+                sourceTabHost: session.tabHost,
+                targetUrl: nextOverflowUrl,
+                nextSectorNum: nextSector,
+                autoServe: session.serveFiles,
+                autoRecover: session.recoverErrors,
+                triedModels: null,
+                triedOverflowUrls: session.triedOverflowUrls,
+                originalTask: st.originalTask || session.lastOriginalTask,
+                preferredModel: ''
+              });
+              diagLog.warn('auto.quota_overflow_rotated', { fromTabId: tabId, toTabId: newTab.id, targetUrl: nextOverflowUrl, sectorNum: nextSector });
+              stopSession(tabId, 'done', `Daily quota hit — rotated to Sector ${nextSector} on fresh-quota URL (keeping Colab alive).`, 'ok', { keepColab: true });
+              return;
+            } catch (ovErr) {
+              diagLog.warn('auto.quota_overflow_failed', { tabId, targetUrl: nextOverflowUrl, error: ovErr?.message || String(ovErr) });
+            }
+          }
           if (session.recoverErrors && gset.quotaAutoWaitReset && resetMs > 0) {
             stopColabOwnedBestEffort('quota_wait');
             session.state = 'quota_wait';
@@ -4958,10 +5096,10 @@
   };
   action('build-handoff', async () => {
     if (!dir) throw Error('Link a folder first.');
-    let st = null, targetId = viewedTabId;
+    let st = null, targetId = viewedTabId, tab = null;
     try {
       const payload = { inventoryPaths: cachedInventoryPaths };
-      const tab = await chatTab();
+      tab = await chatTab();
       targetId = tab?.id ?? viewedTabId;
       st = targetId != null ? await agentOnTab(targetId, 'status', payload, tab) : await agent('status', payload);
     } catch {}
@@ -4980,7 +5118,8 @@
       pendingRequests: pending,
       latestReplyText: st?.replyText || s?.lastReplyText || $('source').value || '',
       usedTokens: tokenUsage.used,
-      limitTokens: tokenUsage.limit || DEFAULT_TOKEN_LIMIT
+      limitTokens: tokenUsage.limit || DEFAULT_TOKEN_LIMIT,
+      sourceUrl: tab?.url || ''
     }, targetId);
     updateAutoMeta();
     say('Fresh-chat continuation prompt ready below.' + (review.length ? ' Save staged changes above before switching chats.' : ''), 'ok');
@@ -5000,28 +5139,74 @@
   action('launch-fresh-chat', async () => {
     const text = $('handoff-prompt').value;
     if (!text.trim()) throw Error('Nothing to continue with.');
+    const rawTargetUrl = $('handoff-target-url').value.trim();
+    if (rawTargetUrl && !normalizeSupportedChatUrl(rawTargetUrl)) {
+      throw Error('Target chat URL must be a supported HTTPS AI chat URL.');
+    }
     const s = handoffTabId != null ? sessions.get(handoffTabId) : activeSession();
     const nextSector = s?.handoffData?.sectorNum || savedSectorHandoff?.sectorNum || ((s?.sectorNum || 1) + 1);
     const newTab = await launchFreshChatWithPrompt({
       promptText: text,
       sourceTabHost: s?.tabHost || '',
+      targetUrl: rawTargetUrl,
       nextSectorNum: nextSector,
       autoServe: Boolean(dir && !needsReconnect),
       autoRecover: true,
       originalTask: s?.lastOriginalTask || savedSectorHandoff?.originalTask || ''
     });
+    if (s) { s.handoffData = null; if (s.attention === 'handoff') s.attention = null; }
     handoffTabId = null;
     $('handoff-pane').hidden = true;
-    say(`Opened fresh chat (Sector ${nextSector}) and started Auto-serve + Auto-recover.`, 'ok');
+    renderSessionStrip();
+    say(rawTargetUrl
+      ? `Opened target URL (Sector ${nextSector}) and started Auto-serve + Auto-recover.`
+      : `Opened fresh chat (Sector ${nextSector}) and started Auto-serve + Auto-recover.`, 'ok');
     return newTab;
   });
+  action('resume-here-handoff', async () => {
+    const text = $('handoff-prompt').value;
+    if (!text.trim()) throw Error('Nothing to continue with.');
+    const s = handoffTabId != null ? sessions.get(handoffTabId) : activeSession();
+    const nextSector = s?.handoffData?.sectorNum || savedSectorHandoff?.sectorNum || ((s?.sectorNum || 1) + 1);
+    const originalTask = s?.lastOriginalTask || savedSectorHandoff?.originalTask || '';
+    const targetTab = await chatTab();
+    if (!targetTab?.id) throw Error('Open a supported AI chat tab first.');
+    await ensureAgent(targetTab);
+    const outbound = withColabGuidance(text);
+    const fillRes = await agentOnTab(targetTab.id, 'fill', { prompt: outbound, autoSend: true, rejectNonEmptyDraft: false, appendTaskMarker: false }, targetTab, { rpcTimeoutMs: 15_000 });
+    if (!fillRes?.ok || fillRes?.sendFailed) {
+      throw Error(fillRes?.error || 'Could not submit continuation prompt in the current chat tab.');
+    }
+    const autoServe = Boolean(dir && !needsReconnect);
+    await startSessionOnTab(targetTab.id, { serveFiles: autoServe, recoverErrors: true, knownTab: targetTab });
+    const ns = sessions.get(targetTab.id);
+    if (ns) {
+      ns.sectorNum = nextSector;
+      ns.autoSawGenerating = true;
+      ns.justStarted = false;
+      ns.handoffData = null;
+      if (ns.attention === 'handoff') ns.attention = null;
+      if (originalTask) ns.lastOriginalTask = originalTask;
+      if (isViewing(targetTab.id)) updateAutoMeta();
+    }
+    if (s && s !== ns) { s.handoffData = null; if (s.attention === 'handoff') s.attention = null; }
+    handoffTabId = null;
+    $('handoff-pane').hidden = true;
+    renderSessionStrip();
+    say(autoServe
+      ? `Submitted Sector ${nextSector} continuation in this chat and started Auto-serve + Auto-recover.`
+      : `Submitted Sector ${nextSector} continuation in this chat and armed Auto-recover.`, 'ok');
+    return targetTab;
+  });
   $('resume-sector').onclick = async () => {
-    const pkg = savedSectorHandoff || await loadSavedHandoff();
+    const prevPkg = savedSectorHandoff;
+    const pkg = await loadSavedHandoff(dir?.name || undefined) || prevPkg;
     if (!pkg?.promptText) return say('No saved sector handoff found for this folder.', 'warn');
     $('handoff-prompt').value = pkg.promptText;
+    if (pkg.targetUrl) $('handoff-target-url').value = pkg.targetUrl;
     $('handoff-pane').hidden = false;
     handoffTabId = viewedTabId;
-    say(`Loaded saved Sector ${pkg.sectorNum || 2} handoff. Click "Open fresh chat & resume" or "Fill into chat".`, 'info');
+    say(`Loaded saved Sector ${pkg.sectorNum || 2} handoff. Click "Open URL & resume", "Fill & start auto here", or "Fill into chat".`, 'info');
   };
   $('close-handoff').onclick = () => {
     const s = handoffTabId != null ? sessions.get(handoffTabId) : activeSession();
