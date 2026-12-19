@@ -126,6 +126,14 @@
       const scopeText = (scope.innerText || scope.textContent || '').trim();
       const withoutModelHeader = scopeText.replace(/^model\s*(?:[·•]\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?\s*/i, '').trim();
       if (/^(?:thinking|thought)(?:\.{3}|…)?(?:\s+\d{1,2}:\d{2}\s*(?:AM|PM)?(?:\s*[·•]\s*[\d.]+s)?)?$/i.test(withoutModelHeader)) return 'scope-thinking-only';
+      // If the turn already rendered a Thought block but has zero non-thought answer text and no non-thought code blocks,
+      // AI Studio is still transitioning from Thinking -> final answer (do not declare "complete" prematurely).
+      if (scope.querySelector?.(THOUGHT_SELECTOR)) {
+        const answerText = getNonThoughtText(scope).replace(/^model\s*(?:[·•]\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?\s*/i, '').trim();
+        const hasNonThoughtCode = [...(scope.querySelectorAll?.('pre, code, ms-code-block, .code-block') || [])]
+          .some(el => !excludedNode(el) && !isInsideThoughtOrCode(el.parentElement, scope));
+        if (!answerText && !hasNonThoughtCode) return 'thought-without-answer';
+      }
     }
     return null;
   }
@@ -159,7 +167,7 @@
     for (const block of blocks) {
       const code = block.querySelector('code') || block;
       const text = codeText(block, code);
-      if (globalThis.promptFs.onlyRequests?.(text)) continue; // READ_FILE lines, handled by the panel
+      if (globalThis.promptFs.onlyRequests?.(text) || globalThis.promptFs.execCodeBlock?.(text)) continue; // READ_FILE / RUN_CODE blocks, handled by the panel
       if (new TextEncoder().encode(text).length > 2_000_000) throw Error('An AI code block exceeds 2 MB.');
       const newline = text.indexOf('\n');
       const firstLine = (newline < 0 ? text : text.slice(0, newline)).replace(/\r$/, '');
@@ -216,9 +224,9 @@
   // textContent has no line breaks; join the lines instead. Reading only the
   // code element also leaves out labels like "JavaScript" in the box header.
   function codeText(block, code) {
-    const lines = [...block.querySelectorAll('.cm-line')];
+    const lines = block?.querySelectorAll ? [...block.querySelectorAll('.cm-line')] : [];
     if (lines.length) return lines.map(line => line.textContent).join('\n');
-    return code.textContent || '';
+    return code?.textContent || '';
   }
 
   function replyBlockFilename(block, code, scope, inventoryPaths = []) {
@@ -456,6 +464,16 @@
 
   const THOUGHT_SELECTOR = 'ms-thought-chunk, .thought-container, .thinking-container, [data-testid="thought-chunk"]';
   const BLOCK_TAGS = new Set(['DIV', 'P', 'LI', 'BR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE', 'TR']);
+  function blockRawText(el) {
+    if (!el) return '';
+    const hasCmLines = Boolean(el.querySelectorAll?.('.cm-line')?.length);
+    const codeEl = el.querySelector?.('code') || null;
+    if (hasCmLines || codeEl) {
+      return codeText(el, codeEl) || el.innerText || el.textContent || '';
+    }
+    return el.innerText || el.textContent || '';
+  }
+
   function extractRequestText(scope) {
     if (!scope) return '';
     if (!scope.querySelector?.(`${THOUGHT_SELECTOR}, pre, ms-code-block`)) {
@@ -468,9 +486,9 @@
       if (typeof node === 'string') { parts.push(node); return; }
       if (node.nodeType === 3) { parts.push(node.nodeValue ?? node.textContent ?? ''); return; }
       if (node.nodeType !== 1) return;
-      if (excludedNode(node) || node.matches?.(THOUGHT_SELECTOR)) return;
+      if (excludedNode(node) || node.matches?.(`${THOUGHT_SELECTOR}, ms-code-execution-result, [class*="code-execution" i]`) || isInsideThoughtOrCode(node.parentElement, scope)) return;
       if (node.matches?.('pre, ms-code-block')) {
-        const blockText = (node.innerText || node.textContent || '').trim();
+        const blockText = blockRawText(node).trim();
         if (blockText && onlyReqs(blockText)) parts.push('\n', blockText, '\n');
         return;
       }
@@ -490,9 +508,23 @@
     return parts.join('').replace(/\n{3,}/g, '\n\n').trim();
   }
 
-  const FATAL_ERR_RE = /context\s*length|token\s*limit|exceeds\s*the\s*maximum|sign\s*in|session\s*expired|api\s*key|billing/i;
+  const FATAL_ERR_RE = /(?:exceeds?\s+the\s+maximum\s+(?:context|token)|(?:context\s*length|token\s*limit)\s+(?:exceeded|reached)|invalid\s+api\s*key|session\s*(?:has\s+)?expired|billing\s+(?:error|disabled|not\s+enabled|required|account)|please\s+sign\s+in\s+again)/i;
+  const FATAL_ERR_STRICT_RE = /context\s*length|token\s*limit|exceeds\s*the\s*maximum|sign\s*in|session\s*expired|api\s*key|billing/i;
+  const QUOTA_ERR_RE = /(?:quota\s+exceeded|reached\s+(?:the\s+|your\s+)?daily\s+limit|daily\s+limit\s+of\s+requests|select\s+a\s+different\s+model|try\s+again\s+tomorrow|usage\s+limit\s+reached|out\s+of\s+(?:free\s+)?(?:messages|requests|quota)|free\s+plan\s+limit|pro\s+limit\s+reached)/i;
   const SYSTEM_ERR_RE = /model\s+isn['’]t\s+available|not\s+available\s+right\s+now|please\s+wait\s+a\s+minute|an\s+internal\s+error(?:\s+has\s+occurred)?|failed\s+to\s+generate|something\s+went\s+wrong|rate\s+limit|quota\s+exceeded|resource\s+exhausted|too\s+many\s+requests|model\s+(?:is\s+)?overloaded|deadline\s+exceeded|service\s+unavailable|network\s+error|failed\s+to\s+fetch|request\s+failed|content\s+blocked|response\s+blocked|error\s+occurred/i;
   const ERROR_ICON_RE = /^(?:error|error_outline|report|report_problem|warning|warning_amber|cancel)$/i;
+
+  function parseQuotaResetMs(text) {
+    const s = String(text || '');
+    const m = s.match(/(?:resets?|try\s+again)\s+in\s+(?:(\d+)\s*(?:hours?|hrs?|h)\b)?[\s,]*(?:(\d+)\s*(?:minutes?|mins?|m)\b)?/i);
+    if (m && (m[1] || m[2])) {
+      const hours = Number(m[1] || 0);
+      const mins = Number(m[2] || 0);
+      const ms = (hours * 60 + mins) * 60_000;
+      if (Number.isFinite(ms) && ms > 0) return ms;
+    }
+    return null;
+  }
 
   function isRedTextColor(colorStr) {
     if (!colorStr) return false;
@@ -527,7 +559,7 @@
       if (typeof node === 'string') { out += node; return; }
       if (node.nodeType === 3) { out += node.nodeValue ?? node.textContent ?? ''; return; }
       if (node.nodeType !== 1) return;
-      if (excludedNode(node) || isInsideThoughtOrCode(node, null)) return;
+      if (excludedNode(node) || isInsideThoughtOrCode(node, root)) return;
       if (node.tagName === 'MAT-ICON') return;
       const kids = node.childNodes?.length ? node.childNodes : node.children;
       if (kids?.length) {
@@ -540,9 +572,15 @@
     return out.replace(/\s+/g, ' ').trim();
   }
 
-  function classifyErr(msg) {
+  function classifyErr(msg, source = 'text_match') {
     const clean = String(msg || '').replace(/\s+/g, ' ').trim().slice(0, 160);
-    return { type: FATAL_ERR_RE.test(clean) ? 'fatal' : 'retryable', msg: clean };
+    const isExplicit = source === 'toast' || source === 'icon' || source === 'error_chunk' || source === 'red_text';
+    if (QUOTA_ERR_RE.test(clean)) {
+      const resetMs = parseQuotaResetMs(msg);
+      return { type: 'quota', msg: clean, source, ...(resetMs ? { resetMs } : {}) };
+    }
+    const isFatal = isExplicit ? FATAL_ERR_STRICT_RE.test(clean) : FATAL_ERR_RE.test(clean);
+    return { type: isFatal ? 'fatal' : 'retryable', msg: clean, source };
   }
 
   function nodeColor(node) {
@@ -555,8 +593,8 @@
       if (excludedNode(toast) || toast.closest?.('pre, code') || !isElementVisible(toast, false)) continue;
       const t = (toast.innerText || toast.textContent || '').replace(/\s+/g, ' ').trim();
       if (!t) continue;
-      if (FATAL_ERR_RE.test(t) || SYSTEM_ERR_RE.test(t) || isRedTextColor(nodeColor(toast))) {
-        return classifyErr(t);
+      if (FATAL_ERR_RE.test(t) || QUOTA_ERR_RE.test(t) || SYSTEM_ERR_RE.test(t) || isRedTextColor(nodeColor(toast))) {
+        return classifyErr(t, 'toast');
       }
     }
     if (!scope) return null;
@@ -569,7 +607,7 @@
       const isRedIcon = isRedTextColor(nodeColor(ic));
       if (isErrIcon || (isRedIcon && /error|info|report|warning/i.test(iconName))) {
         const parentText = (ic.parentElement?.innerText || ic.parentElement?.textContent || '').replace(/\s+/g, ' ').replace(iconName, '').trim();
-        return classifyErr(parentText || 'Model error');
+        return classifyErr(parentText || 'Model error', 'icon');
       }
     }
 
@@ -577,7 +615,7 @@
     for (const node of scope.querySelectorAll?.('ms-error-chunk, .model-error, .error-message, .turn-error, mat-error, [role="alert"]') || []) {
       if (excludedNode(node) || !isElementVisible(node, false) || isInsideThoughtOrCode(node, scope)) continue;
       const t = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
-      if (t) return classifyErr(t);
+      if (t) return classifyErr(t, 'error_chunk');
     }
 
     // 4. Red error text (#ffb4ab / Material reds) outside Thoughts & code
@@ -598,15 +636,15 @@
       }
     };
     walkForRed(scope);
-    if (redTextFound) return classifyErr(redTextFound);
+    if (redTextFound) return classifyErr(redTextFound, 'red_text');
 
     // 5. Fallback: short system error wording or empty crashed turn after generation
     const answerText = getNonThoughtText(scope).replace(/^model\s*(?:[·•]\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?\s*/i, '').trim();
-    if (sawGeneration && !answerText && !scope.querySelector?.('pre, code, ms-code-block')) {
-      return { type: 'retryable', msg: 'Empty model response after stop' };
+    if (sawGeneration && !answerText && !scope.querySelector?.('pre, code, ms-code-block, .code-block')) {
+      return { type: 'retryable', msg: 'Empty model response after stop', source: 'empty_turn' };
     }
-    if (answerText && answerText.length <= 300 && (FATAL_ERR_RE.test(answerText) || SYSTEM_ERR_RE.test(answerText))) {
-      return classifyErr(answerText);
+    if (answerText && answerText.length <= 300 && (FATAL_ERR_RE.test(answerText) || QUOTA_ERR_RE.test(answerText) || SYSTEM_ERR_RE.test(answerText))) {
+      return classifyErr(answerText, 'text_match');
     }
     return null;
   }
@@ -640,21 +678,17 @@
       out.push(item);
     };
     const parseCmds = promptFs.cmdRequests || (() => []);
+    const parseColab = promptFs.colabRequests || (() => []);
     const parseCode = promptFs.execCodeBlock || (() => null);
+    for (const item of parseColab(reqText, max)) add(item);
     for (const item of parseCmds(reqText, max)) add(item);
     if (scope?.querySelectorAll) {
       for (const el of scope.querySelectorAll('pre, ms-code-block')) {
         if (excludedNode(el) || el.matches?.(THOUGHT_SELECTOR)) continue;
         // Skip nested <pre> inside ms-code-block to avoid parsing the same block twice.
         if (el.tagName === 'PRE' && el.closest?.('ms-code-block')) continue;
-        let insideThought = false;
-        let cur = el.parentElement;
-        while (cur && cur !== scope) {
-          if (cur.matches?.(THOUGHT_SELECTOR)) { insideThought = true; break; }
-          cur = cur.parentElement;
-        }
-        if (insideThought) continue;
-        const raw = el.querySelector?.('code')?.textContent || el.innerText || el.textContent || '';
+        if (isInsideThoughtOrCode(el.parentElement, scope)) continue;
+        const raw = blockRawText(el);
         const item = parseCode(raw);
         if (item) add(item);
       }
@@ -662,10 +696,34 @@
     return out;
   }
 
+  function hasFencedExecHeader(scope) {
+    const checkHeader = promptFs.hasExecCodeHeader;
+    if (!checkHeader || !scope?.querySelectorAll) return false;
+    for (const el of scope.querySelectorAll('pre, ms-code-block')) {
+      if (excludedNode(el) || el.matches?.(THOUGHT_SELECTOR)) continue;
+      if (el.tagName === 'PRE' && el.closest?.('ms-code-block')) continue;
+      if (isInsideThoughtOrCode(el.parentElement, scope)) continue;
+      if (checkHeader(blockRawText(el))) return true;
+    }
+    return false;
+  }
+
+  function hasOversizedExecBlock(scope) {
+    const check = promptFs.isOversizedExecCode;
+    if (!check || !scope?.querySelectorAll) return false;
+    for (const el of scope.querySelectorAll('pre, ms-code-block')) {
+      if (excludedNode(el) || el.matches?.(THOUGHT_SELECTOR)) continue;
+      if (el.tagName === 'PRE' && el.closest?.('ms-code-block')) continue;
+      if (isInsideThoughtOrCode(el.parentElement, scope)) continue;
+      if (check(blockRawText(el))) return true;
+    }
+    return false;
+  }
+
   Object.assign(promptFs, {
     detectLatestReply, assertReplyFinished, filesFromReply,
     parseTokenNumber, readTokenUsage, extractOriginalTask,
-    extractLatestReplyText, extractRequestText, execRequestsFromScope, detectReplyError, detectReplyErrorInfo,
-    estimateChatTokens, isGenerating
+    extractLatestReplyText, extractRequestText, execRequestsFromScope, hasFencedExecHeader, hasOversizedExecBlock, detectReplyError, detectReplyErrorInfo,
+    parseQuotaResetMs, estimateChatTokens, isGenerating
   });
 })();

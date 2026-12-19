@@ -217,7 +217,7 @@ class Directory {
     }
   }
 }
-function harness({ store = memoryStore() } = {}) {
+function harness({ store = memoryStore(), localStorage } = {}) {
   const doc = { clicked: [], queries: [], activeElement: null, documentElement: { clientWidth: 1440 }, createElement(tag) { return new Element(tag, doc); }, createTextNode(t) { const e = new Element('#text', doc); e.textContent = t; return e; } };
   doc.body = new Element('body', doc); doc.getElementById = id => doc.body.getElementById(id);
   doc.querySelectorAll = selector => { doc.queries.push(selector); return doc.body.querySelectorAll(selector); };
@@ -229,6 +229,7 @@ function harness({ store = memoryStore() } = {}) {
   const tabListeners = { activated: [], updated: [], removed: [] };
   const chrome = {
     runtime: { id: 'test', onMessage: { addListener(fn) { agentListener = fn; } } },
+    storage: { local: localStorage },
     tabs: { query: async () => [{ id: 1, url: 'https://chatgpt.com/' }], get: async () => ({ id: 1, url: 'https://chatgpt.com/' }),
       sendMessage: (tabId, msg) => new Promise((resolve, reject) => { if (!agentListener) return reject(Error('No receiver')); agentListener(msg, { id: 'test' }, resolve); }),
       onActivated: { addListener: fn => tabListeners.activated.push(fn) },
@@ -866,6 +867,28 @@ test('agent sub-harness: fill() enforces rejectNonEmptyDraft unconditionally and
   }
 });
 
+test('agent deduplicates the raw refill payload and compares the complete recovery draft locally', async () => {
+  let box;
+  const a = agentHarness({ build(body, el) {
+    box = el('textarea', { 'aria-label': 'Prompt input' });
+    body.append(el('ms-prompt-input-wrapper', {}, box));
+  } });
+  const raw = 'Task and editable notes\n\nCOLAB SANDBOX (prompt-fs):\nKeep this note.\nEND COLAB SANDBOX';
+  const first = raw + '\n\n' + 'Last observed status '.repeat(20);
+  const latest = raw + '\n\nFresh status';
+  const fill = (prompt) => a.send({ type: 'fill', prompt, rawPromptLength: raw.length, appendTaskMarker: false });
+  assert.equal((await fill(first)).ok, true);
+  const status = await a.send({ type: 'status', draftCandidate: first });
+  assert.equal(status.draftText.length, 300);
+  assert.equal(status.draftMatches, true);
+  assert.equal((await a.send({ type: 'status', draftCandidate: first.trim() + ' edited' })).draftMatches, false);
+  assert.deepEqual(await fill(latest), { already: true });
+  assert.equal(box.value, first);
+  box.value = '';
+  assert.equal((await fill(latest)).ok, true);
+  assert.equal(box.value, latest);
+});
+
 test('agent sub-harness: status handles prose-only replies, newest user turns, and readTokenUsage excludes chat replies', async () => {
   // 1. Primary AI Studio token selector + prose-only completion + decoy inside chat turn.
   const a1 = agentHarness({
@@ -1018,6 +1041,492 @@ const startAuto = async h => {
   await tick(h);
 };
 
+function mockOwnedColab(h, { visibleSessions = sessions => sessions, stopErrors = [], replies = {} } = {}) {
+  const calls = [];
+  let receive;
+  let sessions = [{ owned: true, name: 'pfs-project', profile: 't4', status: 'running', startedAt: '2026-12-19T20:00:00Z' }];
+  h.context.setInterval ??= () => 1;
+  h.context.clearInterval = () => {};
+  h.context.chrome.runtime.connectNative = () => ({
+    onMessage: { addListener(fn) { receive = fn; } },
+    onDisconnect: { addListener() {} },
+    postMessage(msg) {
+      calls.push(msg);
+      const override = replies[msg.action]?.(msg);
+      if (override?.then) {
+        override.then(value => receive({ id: msg.id, ok: true, ...value }));
+        return;
+      }
+      if (override) return receive({ id: msg.id, ok: true, ...override });
+      if (msg.action === 'colabStop') {
+        const errors = stopErrors.shift();
+        if (errors) return receive({ id: msg.id, ok: false, stopped: [], errors });
+        sessions = [];
+      }
+      const listed = visibleSessions(sessions);
+      const result = msg.action === 'colabStart' ? { reused: true, session: 'pfs-project' }
+        : msg.action === 'colabStatus' ? { installed: true, signedIn: true, sessions: listed, usage: { active: listed.length } }
+        : {};
+      receive({ id: msg.id, ok: true, ...result });
+    }
+  });
+  h.get('opt-colab').checked = true;
+  h.get('opt-colab').onchange();
+  return calls;
+}
+
+const colabGuidance = /COLAB SANDBOX \(prompt-fs\):/g;
+
+test('outgoing Colab guidance uses fresh complete status and never includes host account details', async () => {
+  const h = harness();
+  await h.link(new Directory('project', { 'a.js': 'const quoted = `value`;\n' }));
+  h.get('files').querySelectorAll('input')[0].checked = true;
+  let now = Date.parse('2026-12-19T20:00:00Z');
+  h.context.Date = class extends Date { static now() { return now; } };
+  let poll;
+  h.context.setInterval = fn => { poll = fn; return 1; };
+  let sessions = [{
+    owned: true, name: 'pfs-private', profile: 't4', status: 'running',
+    endpoint: 'https://private.invalid/vm', startedAt: new Date(now).toISOString()
+  }];
+  let probe = {};
+  const calls = mockOwnedColab(h, {
+    replies: { colabStatus: () => ({ installed: true, signedIn: true, sessions, usage: { active: sessions.length, balance: 987.65 }, ...probe }) }
+  });
+  const copy = async () => { await h.click('copy'); return h.clipboards.at(-1); };
+  let output = await copy();
+  assert.match(output, /last observed a running owned runtime/);
+  assert.match(output, /FILE: a\.js\nconst quoted = `value`;/);
+  assert.match(output, /Wait for a successful sync result/);
+  assert.match(output, /first line inside the fence/);
+  assert.match(output, /auto-start profiles: cpu, cpu-highmem, t4/);
+  assert.doesNotMatch(output, /pfs-private|private\.invalid|987\.65|Colab sandbox available/);
+  assert.doesNotMatch(output, /^\s*(?:COLAB_START:|COLAB_SYNC\s*$|RUN_(?:CMD|CODE)@colab:)/m);
+  assert.equal(output.match(colabGuidance).length, 1);
+  const statusCalls = () => calls.filter(c => c.action === 'colabStatus').length;
+  const before = statusCalls();
+  now += 46_000;
+  assert.match(await copy(), /Runtime status is unverified/);
+  assert.equal(statusCalls(), before, 'copy should use the polling cache without a host request');
+  sessions = [{ owned: false, name: 'private-foreign' }];
+  poll(); await h.settle();
+  assert.match(await copy(), /found no owned runtime/);
+  for (const invalid of [{ sessions: undefined }, { sessions: {} }, { usage: { active: 2 } }, { signedIn: false }, { ok: false, error: 'probe failed' }]) {
+    probe = invalid;
+    poll(); await h.settle();
+    assert.match(await copy(), /Runtime status is unverified/);
+  }
+  h.get('opt-colab').checked = false;
+  assert.doesNotMatch(await copy(), colabGuidance);
+});
+
+test('relink invalidates Colab guidance until a probe for the new workspace succeeds', async () => {
+  const h = harness({ localStorage: {
+    async get(key) { return { [key]: { colab: true } }; },
+    async set() {}
+  } });
+  let poll;
+  h.context.setInterval = fn => { poll = fn; return 1; };
+  await h.settle();
+  await h.link(new Directory('first', { 'a.js': 'a()\n' }));
+  const pending = [];
+  let defer = false;
+  const snapshot = {
+    installed: true, signedIn: true, usage: { active: 1 },
+    sessions: [{ owned: true, status: 'running', startedAt: '2026-12-19T20:00:00Z' }]
+  };
+  mockOwnedColab(h, { replies: {
+    colabStatus: () => defer ? new Promise(resolve => pending.push(resolve)) : snapshot
+  } });
+  const copy = async () => {
+    h.get('files').querySelectorAll('input')[0].checked = true;
+    await h.click('copy');
+    return h.clipboards.at(-1);
+  };
+  assert.match(await copy(), /last observed a running owned runtime/);
+  defer = true;
+  poll();
+  h.pickers.push(new Directory('second', { 'b.js': 'b()\n' }));
+  await h.click('relink');
+  assert.equal(pending.length, 2);
+  assert.match(await copy(), /Runtime status is unverified/);
+  pending[0](snapshot);
+  await h.settle();
+  assert.match(await copy(), /Runtime status is unverified/);
+  pending[1](snapshot);
+  await h.settle();
+  const fresh = await copy();
+  assert.match(fresh, /last observed a running owned runtime available through Colab routing/);
+  assert.match(fresh, /sync result for that workspace and runtime/);
+  assert.match(fresh, /FILE: b\.js/);
+});
+
+test('Colab host rejection reaches manual mixed output and preserves sync ordering and approval', async () => {
+  const h = harness();
+  await h.link(new Directory('project', { 'a.js': 'a()\n' }));
+  h.get('opt-exec').checked = true;
+  const calls = mockOwnedColab(h, {
+    visibleSessions: () => [],
+    replies: { colabSync: () => ({
+      ok: false, error: 'Upload failed for pfs-private: https://private.invalid/upload (person@example.com) from C:\\Users\\private\\source to /home/private/work.'
+    }) }
+  });
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (id, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'latest') return {
+      replyId: 1, files: [], requests: ['a.js'],
+      execRequests: [{ kind: 'colab_sync', code: 'COLAB_SYNC', target: 'colab', lang: 'colab' }]
+    };
+    assert.equal(msg.type, 'fill');
+    fills.push(msg);
+    return { ok: true };
+  };
+  await h.click('latest');
+  assert.equal(calls.some(c => c.action === 'colabSync'), false);
+  await h.get('exec-list').querySelectorAll('button').find(b => b.textContent === 'Run').click();
+  assert.ok(calls.some(c => c.action === 'colabSync'));
+  const preview = h.get('exec-batch-output').value;
+  assert.match(preview, /EXEC_RESULT \(COLAB COLAB_SYNC, exit code unavailable/);
+  assert.match(preview, /STDERR:\n```\nColab sync failed\. The workspace upload failed\./);
+  assert.doesNotMatch(preview, colabGuidance);
+  await h.click('exec-send-all');
+  assert.equal(fills.length, 1);
+  assert.equal(fills[0].autoSend, false);
+  assert.match(fills[0].prompt, /FILE: a\.js/);
+  assert.match(fills[0].prompt, /failed or skipped step does not establish a benchmark result/);
+  assert.match(fills[0].prompt, /in a later reply/);
+  assert.doesNotMatch(fills[0].prompt, /pfs-private|private\.invalid|person@example\.com|C:\\Users|\/home\/private/);
+  assert.equal(fills[0].prompt.slice(fills[0].rawPromptLength).startsWith('\n\nCOLAB SANDBOX'), true);
+  assert.equal(fills[0].prompt.match(colabGuidance).length, 1);
+  assert.equal(calls.some(c => c.action === 'colabExec'), false);
+});
+
+test('Auto-recover retries the exact composed draft after Colab status expires', async () => {
+  const h = harness();
+  await h.link(new Directory('project', { 'a.js': 'a()\n' }));
+  let now = Date.parse('2026-12-19T20:00:00Z');
+  h.context.Date = class extends Date { static now() { return now; } };
+  mockOwnedColab(h);
+  const fills = [];
+  let draftText = '';
+  h.context.chrome.tabs.sendMessage = async (id, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return {
+      hasReply: true, replyId: 1, replyFingerprint: 'retry', replyError: 'Model unavailable', replyErrorType: 'retryable',
+      draftNonEmpty: Boolean(draftText), draftText: draftText.slice(0, 300), draftMatches: msg.draftCandidate === draftText
+    };
+    assert.equal(msg.type, 'fill');
+    fills.push(msg);
+    draftText = msg.prompt;
+    return fills.length === 1 ? { ok: false, sendFailed: true, error: 'Submit did not start generation' } : { ok: true, sent: true };
+  };
+  h.get('auto-recover-delay').value = '2';
+  const recover = async () => {
+    h.get('auto-recover').checked = true;
+    await h.get('auto-recover').onchange();
+    now += 2100;
+    await h.context.promptFs.autoStep();
+  };
+  await recover();
+  assert.match(fills[0].prompt, /^continue where you left off\n\nCOLAB SANDBOX/);
+  assert.match(fills[0].prompt, /last observed a running owned runtime/);
+  assert.equal(h.get('auto-recover').checked, false);
+  now += 60_000;
+  await recover();
+  assert.equal(fills.length, 2);
+  assert.equal(fills[1].prompt, fills[0].prompt);
+  assert.equal(fills[1].rejectNonEmptyDraft, true);
+});
+
+test('guarded Colab start failure reports the host result and never fabricates dependent execution', async () => {
+  const h = harness();
+  await h.link(new Directory('project', { 'a.js': 'a()\n' }));
+  const calls = mockOwnedColab(h, {
+    visibleSessions: () => [],
+    replies: { colabStart: () => ({ ok: false, error: 'Requested accelerator is unavailable. Log at /home/private/startup.log.' }) }
+  });
+  h.get('opt-exec-auto').checked = true;
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (id, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return {
+      hasReply: true, replyId: 1, replyFingerprint: 'colab-failed-start', files: [], requests: ['a.js'],
+      execRequests: [
+        { kind: 'colab_start', code: 't4', target: 'colab' },
+        { kind: 'colab_sync', code: 'COLAB_SYNC', target: 'colab' },
+        { kind: 'cmd', code: 'python benchmark.py --label "two words"', target: 'colab' }
+      ],
+      tokenUsage: { used: 10000, limit: 1000000, source: 'page' }
+    };
+    assert.equal(msg.type, 'fill');
+    fills.push(msg);
+    return { ok: true, sent: true };
+  };
+  await startAuto(h);
+  await h.context.promptFs.autoStep();
+  await h.context.promptFs.autoStep();
+  assert.equal(fills.length, 1);
+  assert.equal(fills[0].autoSend, true);
+  assert.match(fills[0].prompt, /requested capacity could not be confirmed/);
+  assert.doesNotMatch(fills[0].prompt, /\/home\/private|startup\.log/);
+  assert.match(fills[0].prompt, /Skipped because the earlier COLAB_START in this batch failed/);
+  assert.match(fills[0].prompt, /python benchmark\.py --label "two words"/);
+  assert.match(fills[0].prompt, /Wait for a successful sync result/);
+  assert.equal(fills[0].prompt.match(colabGuidance).length, 1);
+  assert.equal(calls.filter(c => c.action === 'colabStart').length, 1);
+  assert.equal(calls.some(c => c.action === 'colabSync' || c.action === 'colabExec'), false);
+});
+
+test('guarded batch skips execution after failed sync and permits standalone Colab commands', async () => {
+  const h = harness();
+  await h.link(new Directory('project', { 'a.js': 'a()\n' }));
+  let transportBroken = false;
+  const calls = mockOwnedColab(h, { replies: {
+    colabSync: () => ({ ok: false, error: 'Unzip failed in /home/private/staging.' }),
+    colabExec: () => {
+      if (transportBroken) throw Error('Native port disconnected near /home/private/native-host.');
+      return { exitCode: 7, stdout: 'one\ntwo\n', stderr: 'test fixture /home/example/data\n', durationMs: 19 };
+    }
+  } });
+  h.get('opt-exec-auto').checked = true;
+  const fills = [];
+  let round = 1;
+  const command = { kind: 'cmd', code: 'python benchmark.py', target: 'colab' };
+  h.context.chrome.tabs.sendMessage = async (id, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return {
+      hasReply: true, replyId: round, replyFingerprint: 'round-' + round,
+      files: [], execRequests: round === 1 ? [{ kind: 'colab_sync', code: 'COLAB_SYNC', target: 'colab' }, command] : [command],
+      tokenUsage: { used: 10000, limit: 1000000, source: 'page' }
+    };
+    assert.equal(msg.type, 'fill');
+    fills.push(msg);
+    return { ok: true, sent: true };
+  };
+  await startAuto(h);
+  for (let i = 0; i < 3; i++) await h.context.promptFs.autoStep();
+  assert.equal(fills.length, 1);
+  assert.match(fills[0].prompt, /^EXEC_RESULTS \(2 batch items\):/);
+  assert.match(fills[0].prompt, /Workspace extraction failed/);
+  assert.match(fills[0].prompt, /Skipped because the earlier COLAB_SYNC in this batch failed/);
+  assert.doesNotMatch(fills[0].prompt, /\/home\/private/);
+  assert.equal(calls.some(c => c.action === 'colabExec'), false);
+  round = 2;
+  for (let i = 0; i < 3; i++) await h.context.promptFs.autoStep();
+  assert.equal(fills.length, 2);
+  assert.equal(calls.filter(c => c.action === 'colabExec').length, 1);
+  assert.match(fills[1].prompt, /exit code 7/);
+  assert.match(fills[1].prompt, /STDOUT:\n```\none\ntwo\n```/);
+  assert.match(fills[1].prompt, /STDERR:\n```\ntest fixture \/home\/example\/data\n```/);
+  round = 3;
+  transportBroken = true;
+  for (let i = 0; i < 3; i++) await h.context.promptFs.autoStep();
+  assert.equal(fills.length, 3);
+  assert.match(fills[2].prompt, /Colab execution request failed/);
+  assert.doesNotMatch(fills[2].prompt, /\/home\/private|native-host/);
+});
+
+test('automatic submit failures keep owned Colab on file and wrap-up pauses until explicit Stop', async () => {
+  for (const [usedTokens, error] of [
+    [10000, 'Submit did not start generation — check Run button.'],
+    [850000, 'Could not find an enabled Send/Run button or submit the chat box.']
+  ]) {
+    const h = harness();
+    await h.link(new Directory('project', { 'a.js': 'a()\n' }));
+    const calls = mockOwnedColab(h);
+    const tab = { id: 1, url: 'https://aistudio.google.com/prompts/test' };
+    h.context.chrome.tabs.query = async () => [tab];
+    h.context.chrome.tabs.get = async () => tab;
+    const fills = [];
+    h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+      if (msg.type === 'ping') return { ok: true };
+      if (msg.type === 'status') return {
+        generating: false, hasReply: true, replyId: 1, replyFingerprint: 'request',
+        requests: ['a.js'], files: [], replyText: 'READ_FILE: a.js', originalTask: 'Audit',
+        tokenUsage: { used: usedTokens, limit: 1000000, source: 'page' }, draftNonEmpty: false
+      };
+      assert.equal(msg.type, 'fill');
+      fills.push(msg);
+      return { ok: false, sendFailed: true, error };
+    };
+    await startAuto(h);
+    await h.context.promptFs.autoStep();
+    assert.equal(fills.length, 1);
+    assert.equal(fills[0].autoSend, true);
+    assert.equal(fills[0].rejectNonEmptyDraft, true);
+    assert.match(fills[0].prompt, usedTokens === 850000 ? /HANDOFF_STATE:/ : /FILE: a\.js/);
+    assert.equal(h.get('auto-toggle').checked, false);
+    assert.match(h.get('auto-meta').textContent, /Paused \(round 0\)/);
+    assert.ok(h.status().includes(error));
+    assert.deepEqual(calls.filter(c => c.action === 'colabStop'), []);
+    assert.equal(h.get('auto-stop').hidden, false);
+    await h.click('auto-stop');
+    assert.deepEqual(calls.filter(c => c.action === 'colabStop').map(c => [c.ownedAll, c.reason]), [[true, 'auto_paused']]);
+  }
+});
+
+test('Stop auto handles an empty Colab snapshot and stays retryable after host failure', async () => {
+  for (const refreshBeforeStop of [false, true]) {
+    const h = harness();
+    await h.link(new Directory('project', { 'a.js': 'a()\n' }));
+    let showOwned = false;
+    let pollColab;
+    h.context.setInterval = callback => { pollColab = callback; return 1; };
+    const calls = mockOwnedColab(h, {
+      visibleSessions: sessions => showOwned ? sessions : [],
+      stopErrors: [['pfs-project: temporary stop failure']]
+    });
+    const tab = { id: 1, url: 'https://aistudio.google.com/prompts/test' };
+    h.context.chrome.tabs.query = async () => [tab];
+    h.context.chrome.tabs.get = async () => tab;
+    h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+      if (msg.type === 'ping') return { ok: true };
+      if (msg.type === 'status') return {
+        generating: false, hasReply: true, replyId: 1, replyFingerprint: 'request',
+        requests: ['a.js'], files: [], replyText: 'READ_FILE: a.js',
+        tokenUsage: { used: 10000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+      };
+      assert.equal(msg.type, 'fill');
+      return { ok: false, sendFailed: true, error: 'Submit did not start generation — check Run button.' };
+    };
+    await startAuto(h);
+    assert.equal(h.get('colab-stop').disabled, true);
+    assert.equal(h.get('auto-stop').hidden, false);
+    assert.equal(calls.some(c => c.action === 'colabStop'), false);
+    if (refreshBeforeStop) {
+      showOwned = true;
+      pollColab();
+      await h.settle();
+      assert.equal(h.get('colab-stop').disabled, false);
+      assert.equal(h.get('auto-stop').hidden, false);
+    }
+    await h.click('auto-stop');
+    assert.match(h.status(), /pfs-project: temporary stop failure/);
+    assert.equal(h.get('auto-stop').hidden, false);
+    assert.equal(h.get('auto-stop').disabled, false);
+    await h.click('auto-stop');
+    assert.equal(h.get('auto-stop').hidden, true);
+    assert.deepEqual(calls.filter(c => c.action === 'colabStop').map(c => [c.ownedAll, c.all, c.reason]), [
+      [true, undefined, 'auto_paused'], [true, undefined, 'auto_paused']
+    ]);
+  }
+});
+
+test('draft blocks, generic fill errors, and turning off Auto-serve still stop owned Colab', async () => {
+  for (const fillReply of [
+    { ok: false, draftBlocked: true },
+    { error: 'Submit did not start generation — check Run button.' },
+    null
+  ]) {
+    const h = harness();
+    await h.link(new Directory('project', { 'a.js': 'a()\n' }));
+    const calls = mockOwnedColab(h, { visibleSessions: sessions => fillReply ? sessions : [] });
+    h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+      if (msg.type === 'ping') return { ok: true };
+      if (msg.type === 'status') return {
+        generating: !fillReply, hasReply: Boolean(fillReply), replyId: 1, replyFingerprint: 'request',
+        requests: ['a.js'], files: [], replyText: 'READ_FILE: a.js',
+        tokenUsage: { used: 10000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+      };
+      assert.equal(msg.type, 'fill');
+      return fillReply;
+    };
+    await startAuto(h);
+    if (!fillReply) {
+      assert.equal(h.get('auto-toggle').checked, true);
+      h.get('auto-toggle').checked = false;
+      await h.get('auto-toggle').onchange();
+    }
+    assert.equal(h.get('auto-toggle').checked, false);
+    assert.deepEqual(calls.filter(c => c.action === 'colabStop').map(c => c.reason), ['auto_paused']);
+  }
+});
+
+test('explicit Stop with an empty Colab snapshot leaves another active tab alone', async () => {
+  const h = harness();
+  await h.link(new Directory('project', { 'a.js': 'a()\n' }));
+  const calls = mockOwnedColab(h, { visibleSessions: () => [] });
+  h.get('opt-colab').checked = false;
+  const tab = id => ({ id, url: `https://aistudio.google.com/prompts/${id}` });
+  let activeTab = 1;
+  h.context.chrome.tabs.query = async () => [tab(activeTab)];
+  h.context.chrome.tabs.get = async id => tab(id);
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    assert.equal(msg.type, 'status');
+    return { generating: true, hasReply: false };
+  };
+  const view = async id => {
+    activeTab = id;
+    for (const activate of h.tabListeners.activated) activate({ tabId: id });
+    await h.settle();
+  };
+  await startAuto(h);
+  await view(2);
+  await startAuto(h);
+  await h.click('auto-stop');
+  assert.equal(calls.some(c => c.action === 'colabStop'), false);
+  await view(1);
+  assert.equal(h.get('auto-toggle').checked, true);
+  await h.click('auto-stop');
+  assert.deepEqual(calls.filter(c => c.action === 'colabStop').map(c => c.ownedAll), [true]);
+});
+
+test('failed automatic exec output and post-exec wrap-up keep the result and owned Colab', async () => {
+  for (const usedTokens of [10000, 849990]) {
+    const h = harness();
+    await h.link(new Directory('project', { 'a.js': 'a()\n' }));
+    const calls = mockOwnedColab(h);
+    h.get('opt-exec-auto').checked = true;
+    const fills = [];
+    h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+      if (msg.type === 'ping') return { ok: true };
+      if (msg.type === 'status') return {
+        generating: false, hasReply: true, replyId: 1, replyFingerprint: 'colab-start',
+        requests: [], files: [], execRequests: [{ kind: 'colab_start', code: 't4', target: 'colab' }],
+        replyText: 'COLAB_START: t4',
+        tokenUsage: { used: usedTokens, limit: 1000000, source: 'page' }, draftNonEmpty: false
+      };
+      assert.equal(msg.type, 'fill');
+      fills.push(msg);
+      return { ok: false, sendFailed: true, error: 'Submit did not start generation — check Run button.' };
+    };
+    await startAuto(h);
+    await h.context.promptFs.autoStep();
+    await h.context.promptFs.autoStep();
+    await h.context.promptFs.autoStep();
+    assert.deepEqual(calls.filter(c => c.action === 'colabStart').map(c => c.idleMin), [45]);
+    assert.equal(fills.length, 1);
+    assert.match(fills[0].prompt, usedTokens === 849990 ? /HANDOFF_STATE:/ : /Reusing an owned Colab runtime/);
+    assert.match(h.get('exec-batch-output').value, /Reusing an owned Colab runtime/);
+    assert.doesNotMatch(fills[0].prompt, /pfs-project/);
+    assert.match(h.status(), /Submit did not start generation/);
+    assert.equal(h.get('auto-toggle').checked, false);
+    assert.deepEqual(calls.filter(c => c.action === 'colabStop'), []);
+  }
+});
+
+test('Colab starts send a 45-minute default and preserve saved folder and global idle limits', async () => {
+  for (const [folderIdle, globalIdle, expected] of [[undefined, undefined, 45], [20, 120, 20], [5, 20, 5], [undefined, 120, 120]]) {
+    const prefs = { 'folder:project': { colabIdleMin: folderIdle }, 'settings:global': { colabIdleMin: globalIdle } };
+    const localStorage = {
+      async get(key) { return { [key]: snapshot(prefs[key]) }; },
+      async set(values) { Object.assign(prefs, snapshot(values)); }
+    };
+    const h = harness({ localStorage });
+    await h.settle();
+    await h.link(new Directory('project', { 'a.js': 'a()\n' }));
+    assert.equal(h.get('set-colabIdleMin').value, String(globalIdle ?? 45));
+    assert.equal(h.get('colab-idle-min').value, String(expected));
+    const calls = mockOwnedColab(h);
+    await h.settle();
+    await h.click('colab-start');
+    assert.deepEqual(calls.filter(c => c.action === 'colabStart').map(c => c.idleMin), [expected]);
+    assert.equal(prefs['folder:project'].colabIdleMin, expected);
+  }
+});
+
 test('auto-serve completes multi-round READ_FILE loop and stages final edits without auto-writing', async () => {
   const dir = new Directory('project', { 'main.js': 'main\n', 'a.js': 'const a = 1;\n', 'b.js': 'const b = 2;\n' });
   const h = harness();
@@ -1122,6 +1631,7 @@ test('auto-serve triggers 1M-token wrap-up and generates fresh-chat handoff prom
   const dir = new Directory('project', { 'main.js': 'main()\n', 'a.js': 'a()\n', 'b.js': 'b()\n' });
   const h = harness();
   await h.link(dir);
+  const calls = mockOwnedColab(h);
   // Share main.js initially so baseline includes main.js before auto-serve starts.
   h.get('files').querySelectorAll('input').find(b => b.attributes['aria-label'] === 'Share main.js').checked = true;
   await h.click('copy');
@@ -1167,6 +1677,7 @@ test('auto-serve triggers 1M-token wrap-up and generates fresh-chat handoff prom
   assert.equal(h.get('review-pane').hidden, false);
   assert.equal(dir.shared.files.get('a.js'), 'a()\n');
   assert.equal(h.get('handoff-pane').hidden, false);
+  assert.deepEqual(calls.filter(c => c.action === 'colabStop').map(c => c.reason), ['auto_done']);
   const handoff = h.get('handoff-prompt').value;
   assert.match(handoff, /Audit entire repo/);
   assert.match(handoff, /main\.js/);
@@ -1176,7 +1687,8 @@ test('auto-serve triggers 1M-token wrap-up and generates fresh-chat handoff prom
   assert.match(handoff, /READ_FILE:/);
 
   await h.click('copy-handoff');
-  assert.equal(h.clipboards.at(-1), handoff);
+  assert.ok(h.clipboards.at(-1).startsWith(handoff + '\n\n'));
+  assert.match(h.clipboards.at(-1), /found no owned runtime/);
 });
 
 test('auto-threshold initializes to 850 (850k) and respects custom threshold values', async () => {
@@ -1202,6 +1714,7 @@ test('auto-serve pauses on possible secret and displays requests pane without se
   const dir = new Directory('project', { 'config.js': 'const api_key = "sk-abcdefghijklmnopqrstuvwxyz123456";\n' });
   const h = harness();
   await h.link(dir);
+  const calls = mockOwnedColab(h);
   const fills = [];
   h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
     if (msg.type === 'ping') return { ok: true };
@@ -1214,6 +1727,7 @@ test('auto-serve pauses on possible secret and displays requests pane without se
   assert.equal(h.get('auto-toggle').checked, false);
   assert.equal(h.get('requests-pane').hidden, false);
   assert.match(h.status(), /secret/i);
+  assert.deepEqual(calls.filter(c => c.action === 'colabStop').map(c => c.reason), ['auto_paused']);
 });
 
 test('auto-serve pauses on non-empty draft (status flag and race-condition draftBlocked)', async () => {
@@ -1497,6 +2011,7 @@ test('pxpipe toggle sends PNG pages via local bridge and shows friendly error wh
   await h.link(dir);
   for (const box of h.get('files').querySelectorAll('input')) box.checked = true;
   h.get('opt-pxpipe').checked = true;
+  h.get('pxpipe-model').value = 'google/gemini-4-neon-xhigh';
 
   // Offline bridge -> friendly actionable error
   h.context.fetch = async () => { throw Error('ECONNREFUSED'); };
@@ -1504,11 +2019,13 @@ test('pxpipe toggle sends PNG pages via local bridge and shows friendly error wh
   assert.match(h.status(), /pxpipe bridge is not running/i);
 
   // Online bridge -> attaches PNG pages + neutral hybrid prompt + savings report
+  h.get('opt-colab').checked = true;
   const sent = [];
   h.context.fetch = async (url, opts) => {
     assert.match(url, /127\.0\.0\.1:47822\/export$/);
     const body = JSON.parse(opts.body);
     assert.equal(body.files.length, 2);
+    assert.equal(body.model, 'google/gemini-4-neon-xhigh');
     return {
       ok: true,
       status: 200,
@@ -1534,7 +2051,49 @@ test('pxpipe toggle sends PNG pages via local bridge and shows friendly error wh
   assert.match(sent[0].prompt, /VERBATIM IDENTIFIER INDEX/);
   assert.match(sent[0].prompt, /DO NOT write or run Python, PIL, OpenCV, or OCR scripts/i);
   assert.match(sent[0].prompt, /READ_FILE: path\/to\/file\.ext:start-end/);
+  assert.match(sent[0].prompt, /Runtime status is unverified/);
   assert.match(h.status(), /Attached 1 pxpipe PNG page.*72% saved/i);
+});
+
+test('pxpipe model id is forwarded to the native host and blank falls back to the host default', async () => {
+  const dir = new Directory('project', { 'a.js': 'export const a = 1;\n' });
+  const h = harness();
+  await h.link(dir);
+  h.get('files').querySelectorAll('input')[0].checked = true;
+  h.get('opt-pxpipe').checked = true;
+  const requests = [];
+  let onMessage;
+  h.context.chrome.runtime.connectNative = () => ({
+    onMessage: { addListener(fn) { onMessage = fn; } },
+    onDisconnect: { addListener() {} },
+    postMessage(msg) {
+      requests.push(msg);
+      if (msg.action === 'export') {
+        onMessage({ id: msg.id, event: 'pageChunk', pageIndex: 0, name: 'page-001.png', mimeType: 'image/png', chunkIndex: 0, data: 'iVBORw0KGgo=' });
+        return onMessage({ id: msg.id, ok: true, pageCount: 1, factsheet: '', stats: { model: msg.model || 'gemini-4-neon', pageCount: 1, percentSaved: 10 } });
+      }
+      onMessage({ id: msg.id, ok: true, pxpipe: true, version: '0.18.4', model: 'gemini-4-neon' });
+    }
+  });
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'fill') return { ok: true };
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  // Provider prefix + effort suffix survive the trip (pxpipe resolves them).
+  h.get('pxpipe-model').value = 'google/gemini-4-argon-xhigh';
+  await h.click('fill');
+  let exports = requests.filter(r => r.action === 'export');
+  assert.equal(exports.length, 1);
+  assert.equal(exports[0].model, 'google/gemini-4-argon-xhigh');
+
+  // Leaving the field blank omits the override so the host default applies.
+  h.get('pxpipe-model').value = '';
+  await h.click('fill');
+  exports = requests.filter(r => r.action === 'export');
+  assert.equal(exports.length, 2);
+  assert.equal(Object.hasOwn(exports[1], 'model'), false);
 });
 
 test('QoL: auto-serve pre-send grace, fill-handoff, pxpipe health badge, and excluded dirs', async () => {
@@ -1751,6 +2310,7 @@ test('5-layer error detector catches (!) icon and Material 3 red text after code
 
 test('Auto-recover errors waits retry delay, sends "continue where you left off", and works standalone without a folder', async () => {
   const h = harness(); // No folder linked!
+  h.get('opt-colab').checked = true;
   let now = 1000000;
   h.context.Date = class extends Date { static now() { return now; } };
 
@@ -1801,6 +2361,58 @@ test('Auto-recover errors waits retry delay, sends "continue where you left off"
   assert.match(h.status(), /fatal chat error/i);
 });
 
+test('Auto-recover errors does not repeatedly resend continue on an already-handled errored reply', async () => {
+  const h = harness();
+  let now = 2000000;
+  h.context.Date = class extends Date { static now() { return now; } };
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') {
+      return {
+        generating: false,
+        hasReply: true,
+        replyId: 1,
+        replyFingerprint: 'stuck-e1',
+        requests: [],
+        dirRequests: [],
+        execRequests: [],
+        files: [],
+        replyText: '',
+        replyError: "Model isn't available right now.",
+        replyErrorType: 'retryable',
+        replyErrorSource: 'toast',
+        originalTask: '',
+        tokenUsage: { used: 20000, limit: 1000000, source: 'page' },
+        draftNonEmpty: false
+      };
+    }
+    if (msg.type === 'fill') { fills.push(msg); return { ok: true, sent: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  h.get('auto-recover-delay').value = '5';
+  h.get('auto-recover').checked = true;
+  await h.get('auto-recover').onchange();
+  await tick(h);
+  assert.equal(fills.length, 0);
+
+  now += 5100;
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(fills.length, 1);
+
+  // Even after retry delay elapses again, the exact same replyFingerprint must not re-fire
+  now += 25000;
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  now += 25000;
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(fills.length, 1);
+  assert.equal(h.get('auto-recover').checked, true);
+});
+
 test('concurrent per-tab background sessions isolate state, show attention pills without clobbering viewed tab, and scope stops', async () => {
   const dir = new Directory('project', {
     'a.js': 'export const a = 1;\n',
@@ -1840,6 +2452,7 @@ test('concurrent per-tab background sessions isolate state, show attention pills
   };
 
   await h.link(dir);
+  const calls = mockOwnedColab(h);
   // Start Auto-serve on Tab 10 -> sends a.js
   await startAuto(h);
   assert.equal(fills[10].length, 1);
@@ -1865,6 +2478,7 @@ test('concurrent per-tab background sessions isolate state, show attention pills
   assert.equal(h.get('auto-toggle').checked, false);
   assert.equal(h.get('requests-pane').hidden, false);
   assert.match(h.status(), /contain a secret|possible secret/i);
+  assert.deepEqual(calls.filter(c => c.action === 'colabStop'), []);
 
   // Closing Tab 10 removes its pill while Tab 20 stays active
   delete tabsById[10];
@@ -1874,6 +2488,427 @@ test('concurrent per-tab background sessions isolate state, show attention pills
   for (const fn of tabListeners.activated) fn({ tabId: 20, windowId: null });
   await tick(h);
   assert.equal(h.get('auto-toggle').checked, true);
+  await h.click('auto-stop');
+  assert.deepEqual(calls.filter(c => c.action === 'colabStop').map(c => c.reason), ['auto_paused']);
+});
+
+test('Auto-serve debounces empty_turn so transient Thinking->code gaps do not pause immediately', async () => {
+  const dir = new Directory('project', { 'a.js': 'export const a = 1;\n' });
+  const h = harness();
+  await h.link(dir);
+  let now = 3000000;
+  h.context.Date = class extends Date { static now() { return now; } };
+  let phase = 'empty';
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') {
+      if (phase === 'empty') {
+        return {
+          generating: false,
+          hasReply: true,
+          replyId: 9,
+          replyFingerprint: 'fp-empty-9',
+          requests: [],
+          dirRequests: [],
+          ragRequests: [],
+          execRequests: [],
+          files: [],
+          replyText: '',
+          replyError: 'Empty model response after stop',
+          replyErrorType: 'retryable',
+          replyErrorSource: 'empty_turn',
+          originalTask: '',
+          tokenUsage: { used: 20000, limit: 1000000, source: 'page' },
+          draftNonEmpty: false
+        };
+      }
+      return {
+        generating: false,
+        hasReply: true,
+        replyId: 9,
+        replyFingerprint: 'fp-done-9',
+        requests: [],
+        dirRequests: [],
+        ragRequests: [],
+        execRequests: [],
+        files: [],
+        replyText: 'Done!',
+        replyError: '',
+        replyErrorType: '',
+        replyErrorSource: '',
+        originalTask: '',
+        tokenUsage: { used: 20000, limit: 1000000, source: 'page' },
+        draftNonEmpty: false
+      };
+    }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  await startAuto(h);
+  assert.equal(h.get('auto-toggle').checked, true);
+  assert.match(h.get('auto-meta').textContent, /Waiting for reply body/i);
+
+  // Still within 15s grace window -> stays active
+  now += 8000;
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, true);
+
+  // Reply finishes mounting before 15s -> clears empty wait cleanly without pausing
+  phase = 'done';
+  now += 2000;
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, false);
+  assert.match(h.status(), /Auto-serve complete/i);
+
+  // Persistent empty_turn past 15s grace -> pauses with empty_turn error
+  phase = 'empty';
+  await startAuto(h);
+  assert.equal(h.get('auto-toggle').checked, true);
+  now += 14000;
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, true);
+  now += 2000;
+  await h.context.promptFs.autoStep();
+  await tick(h);
+  assert.equal(h.get('auto-toggle').checked, false);
+  assert.match(h.status(), /Empty model response after stop/i);
+});
+
+test('detectReplyErrorInfo ignores empty_turn for .code-block and bounds getNonThoughtText to scope', () => {
+  const ctx = { console, TextEncoder, TextDecoder, Map, Set, JSON };
+  vm.createContext(ctx);
+  vm.runInContext(['src/shared.js', 'src/edits.js', 'src/replies.js'].map(f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8')).join('\n'), ctx);
+  const doc = { querySelectorAll: () => [] };
+  const codeBlockOnly = {
+    nodeType: 1,
+    tagName: 'DIV',
+    children: [],
+    childNodes: [],
+    matches: () => false,
+    closest: () => null,
+    querySelector: sel => sel.includes('.code-block') ? {} : null,
+    querySelectorAll: () => [],
+    style: {}
+  };
+  assert.equal(ctx.promptFs.detectReplyErrorInfo(codeBlockOnly, doc, { sawGeneration: true }), null);
+
+  const ancestorCodeBlock = {
+    nodeType: 1,
+    tagName: 'DIV',
+    matches: sel => sel.includes('.code-block'),
+    parentElement: null,
+    closest: () => null
+  };
+  const scope = {
+    nodeType: 1,
+    tagName: 'DIV',
+    parentElement: ancestorCodeBlock,
+    matches: () => false,
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    style: {},
+    children: [],
+    childNodes: [{ nodeType: 3, nodeValue: 'Reply text inside wrapper' }]
+  };
+  assert.equal(ctx.promptFs.detectReplyErrorInfo(scope, doc, { sawGeneration: true }), null);
+});
+
+test('Colab guard-stopped exec preserves partial stdout/stderr/autoStopped, skips later batch steps, keeps Stop enabled, and labels progress', async () => {
+  const dir = new Directory('project', { 'train.py': 'print("epoch 1")\n' });
+  const h = harness();
+  await h.link(dir);
+  h.get('opt-exec').checked = true;
+  h.get('opt-exec-auto').checked = true;
+  h.get('opt-colab').checked = true;
+
+  h.get('set-colabExecTimeoutMin').value = '9999';
+  h.get('set-colabExecTimeoutMin').onchange();
+  assert.equal(h.get('set-colabExecTimeoutMin').value, '2880');
+  h.get('set-colabStallMin').value = '0';
+  h.get('set-colabStallMin').onchange();
+  assert.equal(h.get('set-colabStallMin').value, '1');
+
+  let onMessage;
+  let pendingExec = null;
+  const hostCalls = [];
+  h.context.chrome.runtime.connectNative = () => ({
+    onMessage: { addListener(fn) { onMessage = fn; } },
+    onDisconnect: { addListener() {} },
+    postMessage(msg) {
+      hostCalls.push(msg);
+      if (msg.action === 'ping') return onMessage({ id: msg.id, ok: true, dcg: false, pxpipe: false });
+      if (msg.action === 'guardCheck') return onMessage({ id: msg.id, ok: true, engine: 'builtin', dcg: false, results: (msg.items || []).map(() => ({ blocked: false, reasons: [] })) });
+      if (msg.action === 'colabStatus') {
+        return onMessage({
+          id: msg.id, ok: true, installed: true, signedIn: true,
+          usage: { balance: 400, ratePerHr: 1.5, active: 1 },
+          sessions: [{ name: 'pfs-t4-1', owned: true, profile: 't4', status: 'running', startedAt: new Date().toISOString(), sessionSpent: 0.5 }]
+        });
+      }
+      if (msg.action === 'colabExec') {
+        pendingExec = msg;
+        onMessage({ id: msg.id, event: 'colabProgress', phase: 'exec', indeterminate: false, pct: 10, state: 'running', message: 'Running on Colab…', detail: 'elapsed 2s' });
+        return;
+      }
+      if (msg.action === 'colabStart') {
+        return onMessage({ id: msg.id, ok: true, reused: false, session: 'pfs-t4-unexpected', profile: 't4', ms: 10 });
+      }
+      if (msg.action === 'kill') {
+        onMessage({ id: msg.id, ok: true, killed: true, killedColab: ['pfs-t4-1'] });
+        if (pendingExec) {
+          const p = pendingExec;
+          pendingExec = null;
+          onMessage({ id: p.id, ok: true, killed: true, autoStopped: true, session: 'pfs-t4-1', exitCode: -1, durationMs: 2500, cwd: '/content/work', stdout: 'partial output\n', stderr: 'Stopped by user.' });
+        }
+        return;
+      }
+      onMessage({ id: msg.id, ok: true });
+    }
+  });
+
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') {
+      return {
+        generating: false,
+        hasReply: true,
+        replyId: 1,
+        replyFingerprint: 'colab-guard-1',
+        requests: [],
+        dirRequests: [],
+        ragRequests: [],
+        execRequests: [
+          { kind: 'code', lang: 'python', code: 'print("epoch 1")', target: 'colab', fp: 'c1' },
+          { kind: 'cmd', lang: 'cmd', code: 'echo step2', target: 'colab', fp: 'c2' }
+        ],
+        files: [],
+        replyText: 'RUN_CODE@colab: python\nprint("epoch 1")\nRUN_CMD@colab: echo step2',
+        originalTask: 'Train model',
+        tokenUsage: { used: 10000, limit: 1000000, source: 'page' },
+        draftNonEmpty: false
+      };
+    }
+    if (msg.type === 'fill') { fills.push(msg); return { ok: true, sent: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  const autoStart = startAuto(h);
+  for (let i = 0; i < 20 && !pendingExec; i++) await tick(h);
+  assert.ok(pendingExec, 'colabExec should be in flight');
+  assert.equal(h.get('colab-progress').hidden, false);
+  assert.equal(h.get('colab-progress-label').textContent, 'Colab exec');
+  assert.equal(h.get('colab-stop').disabled, false);
+
+  const execMsg = pendingExec;
+  pendingExec = null;
+  onMessage({
+    id: execMsg.id,
+    ok: false,
+    guardBlocked: true,
+    autoStopped: true,
+    stalled: true,
+    timedOut: false,
+    session: 'pfs-t4-1',
+    exitCode: -1,
+    durationMs: 4200,
+    cwd: '/content/work',
+    stdout: 'epoch 1 loss=0.42\n',
+    stderr: 'partial stderr',
+    error: 'Stopped by Colab guard: No output or GPU/CPU activity for 60s (activity watchdog); auto-stopping "pfs-t4-1" to stop compute charges.'
+  });
+  await autoStart;
+  await tick(h);
+
+  assert.equal(fills.length, 1);
+  assert.match(fills[0].prompt, /epoch 1 loss=0\.42/);
+  assert.match(fills[0].prompt, /partial stderr/);
+  assert.match(fills[0].prompt, /auto-stopped/i);
+  assert.doesNotMatch(fills[0].prompt, /exit code unavailable.*epoch 1/);
+  assert.equal(hostCalls.filter(c => c.action === 'colabStart').length, 0, 'must not auto-start a fresh runtime after guard stop');
+  assert.match(fills[0].prompt, /Skipped because an earlier Colab step in this batch was stopped by a runtime guard/);
+});
+
+test('resilience hardening: quota classification + model switch, 300k sector auto-rollover, non-blocking auto-recover, crashed tab reload, and thought-only guard', async () => {
+  // 1. Quota classification + reset parsing + thought-only whyGenerating guard
+  const rctx = { console, TextEncoder, TextDecoder, Map, Set, JSON };
+  vm.createContext(rctx);
+  vm.runInContext(['src/shared.js', 'src/edits.js', 'src/replies.js'].map(f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8')).join('\n'), rctx);
+  const quotaToast = {
+    nodeType: 1, tagName: 'MAT-SNACK-BAR-CONTAINER', hidden: false, style: {},
+    innerText: 'Quota exceeded: you have reached the daily limit of requests for this model (resets in 12 hours, 36 minutes). Please select a different model, or try again tomorrow.',
+    textContent: 'Quota exceeded: you have reached the daily limit of requests for this model (resets in 12 hours, 36 minutes). Please select a different model, or try again tomorrow.',
+    getAttribute: () => null, closest: () => null, querySelectorAll: () => [], getClientRects: () => [{ width: 100, height: 20 }]
+  };
+  const qInfo = rctx.promptFs.detectReplyErrorInfo(null, { querySelectorAll: sel => sel.includes('mat-snack-bar-container') ? [quotaToast] : [] });
+  assert.equal(qInfo.type, 'quota');
+  assert.equal(qInfo.resetMs, (12 * 60 + 36) * 60_000);
+
+  const thoughtChild = { nodeType: 1, tagName: 'MS-THOUGHT-CHUNK', hidden: false, textContent: 'Thinking about next step...', matches: sel => sel.includes('ms-thought-chunk'), closest: () => null, parentElement: null };
+  const thoughtOnlyScope = {
+    nodeType: 1, tagName: 'DIV', hidden: false, innerText: 'Model · 9:30 PM\nThought for 8s', textContent: 'Model · 9:30 PM\nThought for 8s',
+    matches: () => false,
+    querySelector: sel => sel.includes('ms-thought-chunk') ? thoughtChild : null,
+    querySelectorAll: () => [],
+    childNodes: [{ nodeType: 3, nodeValue: 'Model · 9:30 PM ' }, thoughtChild],
+    children: [thoughtChild]
+  };
+  assert.equal(rctx.promptFs.isGenerating({ querySelectorAll: () => [] }, thoughtOnlyScope), true);
+
+  // 2. Non-blocking Auto-recover toggle while Auto-serve is in-flight + quota model switch + crashed tab auto-reload + 300k sector auto-rollover
+  const storageData = new Map();
+  const fakeLocalStorage = {
+    async get(k) {
+      if (Array.isArray(k)) return Object.fromEntries(k.map(x => [x, storageData.get(x)]));
+      return { [k]: storageData.get(k) };
+    },
+    async set(obj) { for (const [k, v] of Object.entries(obj)) storageData.set(k, v); }
+  };
+  const dir = new Directory('project', { 'a.js': 'export const a = 1;\n', 'b.js': 'export const b = 2;\n' });
+  const h = harness({ localStorage: fakeLocalStorage });
+  await h.link(dir);
+  let resolveStatus = null;
+  let reloadCount = 0;
+  let crashOnce = false;
+  let tabObj = { id: 10, url: 'https://aistudio.google.com/prompts/p1', status: 'complete' };
+  const fills = [];
+  const switches = [];
+  h.context.chrome.tabs.query = async () => [tabObj];
+  h.context.chrome.tabs.get = async id => (id === 10 ? tabObj : { id, url: 'https://aistudio.google.com/prompts/new_chat', status: 'complete' });
+  h.context.chrome.tabs.reload = async id => { if (id === 10) { reloadCount++; crashOnce = false; } };
+  const createdTabs = [];
+  h.context.chrome.tabs.create = async opts => { const t = { id: 20 + createdTabs.length, url: opts.url, status: 'complete' }; createdTabs.push(t); return t; };
+
+  let mode = 'pending';
+  h.context.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'switchModel') { switches.push(msg); return { ok: true, model: 'Gemini 4 Neon', previousModel: 'Gemini Helium' }; }
+    if (msg.type === 'fill') { fills.push({ tabId, ...msg }); return { ok: true, sent: true }; }
+    if (msg.type === 'status') {
+      if (tabId !== 10) {
+        return {
+          generating: true, hasReply: false, replyId: null, replyFingerprint: '',
+          requests: [], dirRequests: [], ragRequests: [], execRequests: [], files: [],
+          replyText: '', originalTask: 'Finish phase 2',
+          tokenUsage: { used: 5000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+        };
+      }
+      if (crashOnce) throw Error('Could not establish connection. Receiving end does not exist.');
+      if (mode === 'pending') return new Promise(r => { resolveStatus = r; });
+      if (mode === 'quota') {
+        return {
+          generating: false, hasReply: true, replyId: 2, replyFingerprint: 'q-fp',
+          requests: [], dirRequests: [], ragRequests: [], execRequests: [], files: [],
+          replyText: '', replyError: 'Quota exceeded: daily limit reached (resets in 12 hours, 36 minutes).',
+          replyErrorType: 'quota', replyErrorSource: 'toast', replyErrorResetMs: (12 * 60 + 36) * 60_000,
+          currentModel: 'Gemini Helium', originalTask: 'Finish phase 2',
+          tokenUsage: { used: 220000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+        };
+      }
+      if (mode === 'reloaded_handled') {
+        return {
+          generating: false, hasReply: true, replyId: 1, replyFingerprint: 'fp-a',
+          requests: ['a.js'], dirRequests: [], ragRequests: [], execRequests: [], files: [],
+          replyText: 'READ_FILE: a.js', originalTask: 'Finish phase 2',
+          tokenUsage: { used: 250000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+        };
+      }
+      if (mode === 'rollover_trigger') {
+        return {
+          generating: false, hasReply: true, replyId: 3, replyFingerprint: 'fp-roll-1',
+          requests: ['b.js'], dirRequests: [], ragRequests: [], execRequests: [], files: [],
+          replyText: 'READ_FILE: b.js', originalTask: 'Finish phase 2',
+          tokenUsage: { used: 305000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+        };
+      }
+      if (mode === 'rollover_wrap_reply') {
+        return {
+          generating: false, hasReply: true, replyId: 4, replyFingerprint: 'fp-roll-2',
+          requests: [], dirRequests: [], ragRequests: [], execRequests: [], files: [],
+          replyText: 'HANDOFF_STATE:\n1. Completed a.js\n2. Next inspect b.js',
+          originalTask: 'Finish phase 2',
+          tokenUsage: { used: 310000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+        };
+      }
+      return {
+        generating: true, hasReply: false, replyId: null, replyFingerprint: '',
+        requests: [], dirRequests: [], ragRequests: [], execRequests: [], files: [],
+        replyText: '', originalTask: 'Finish phase 2',
+        tokenUsage: { used: 5000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+      };
+    }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+
+  h.get('auto-toggle').checked = true;
+  const startP = h.get('auto-toggle').onchange();
+  for (let i = 0; i < 10 && !resolveStatus; i++) await tick(h);
+  assert.ok(resolveStatus, 'pollAutoStep should be suspended on status');
+
+  // Arming Auto-recover while Auto-serve is inFlight MUST succeed immediately!
+  h.get('auto-recover').checked = true;
+  await h.get('auto-recover').onchange();
+  assert.equal(h.get('auto-recover').checked, true, 'Auto-recover must arm without blocking while inFlight');
+  assert.match(h.status(), /Error auto-recover enabled/i);
+
+  // Resolve initial status with READ_FILE: a.js (marks fp-a as handled + persisted)
+  resolveStatus({
+    generating: false, hasReply: true, replyId: 1, replyFingerprint: 'fp-a',
+    requests: ['a.js'], dirRequests: [], ragRequests: [], execRequests: [], files: [],
+    replyText: 'READ_FILE: a.js', originalTask: 'Finish phase 2',
+    tokenUsage: { used: 100000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+  });
+  await startP;
+  await tick(h);
+  assert.equal(fills.length, 1);
+
+  // Quota hit -> auto-switches to non-paid fallback model and sends continue
+  mode = 'quota';
+  await h.context.promptFs.autoStep(10);
+  await tick(h);
+  assert.equal(switches.length, 1);
+  assert.equal(fills.length, 2);
+  assert.equal(fills[1].prompt, 'continue where you left off');
+
+  // Simulated renderer crash -> auto-reloads tab and resumes without re-serving fp-a
+  crashOnce = true;
+  mode = 'reloaded_handled';
+  await h.context.promptFs.autoStep(10);
+  await tick(h);
+  assert.equal(reloadCount, 1, 'crashed tab should auto-reload when Auto-recover is on');
+  assert.equal(fills.length, 3);
+  assert.equal(fills[2].prompt, 'continue where you left off');
+  assert.doesNotMatch(fills[2].prompt, /FILE: a\.js/);
+  assert.equal(h.get('auto-toggle').checked, true);
+
+  // 3. Sector auto-rollover at 300k tokens -> settles request, wraps up, opens fresh chat tab, submits Sector 2 continuation
+  h.get('opt-auto-rollover').checked = true;
+  h.get('opt-auto-rollover').onchange();
+  mode = 'rollover_trigger';
+  await h.context.promptFs.autoStep(10); await tick(h);
+  await h.context.promptFs.autoStep(10); await tick(h);
+  assert.equal(fills.length, 4);
+  assert.match(fills[3].prompt, /SECTOR 1 ROLLOVER CHECKPOINT/);
+
+  mode = 'rollover_wrap_reply';
+  await h.context.promptFs.autoStep(10); await tick(h);
+  await h.context.promptFs.autoStep(10); await tick(h);
+  await h.context.promptFs.autoStep(10); await tick(h);
+  assert.equal(createdTabs.length, 1, 'auto-rollover should open a fresh chat tab');
+  assert.equal(createdTabs[0].url, 'https://aistudio.google.com/prompts/new_chat');
+  const freshFill = fills.find(f => f.tabId === createdTabs[0].id);
+  assert.ok(freshFill, 'fresh chat tab must receive the Sector 2 continuation prompt');
+  assert.match(freshFill.prompt, /SECTOR 2 CONTINUATION/);
+  assert.match(freshFill.prompt, /Completed a\.js/);
+  assert.equal(h.get('resume-sector').hidden, false, 'saved sector handoff button should be visible');
 });
 
 (async () => {

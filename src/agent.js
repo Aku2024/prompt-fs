@@ -7,7 +7,7 @@
   globalThis.promptFsAgent = true;
   const {
     LIMIT, bytes, headerPath, validateFiles, parse, deletePath,
-    detectLatestReply, filesFromReply, fileRequests, dirRequests, execRequestsFromScope,
+    detectLatestReply, filesFromReply, fileRequests, dirRequests, ragRequests, execRequestsFromScope, hasFencedExecHeader, hasOversizedExecBlock, hasUnparsedExecCode,
     readTokenUsage, extractOriginalTask, extractLatestReplyText, extractRequestText, detectReplyError, detectReplyErrorInfo,
     estimateChatTokens, isGenerating
   } = globalThis.promptFs;
@@ -317,19 +317,21 @@
     return chatTarget;
   }
 
-  async function fill(prompt, { autoSend = false, rejectNonEmptyDraft = false, appendTaskMarker = !autoSend, images = null } = {}) {
+  const normalizeDraft = text => String(text).replace(/\s+/g, ' ').trim();
+  async function fill(prompt, { autoSend = false, rejectNonEmptyDraft = false, appendTaskMarker = !autoSend, images = null, rawPromptLength = 0 } = {}) {
     const target = await resolveChatTarget(), textarea = target.matches('textarea');
     const draft = readBoxText(target);
     if (rejectNonEmptyDraft && draft.trim()) {
       // A stale copy of our own prompt (pasted earlier but never sent) should just be submitted, not block.
-      const norm = t => String(t).replace(/\s+/g, ' ').trim();
-      if (autoSend && norm(draft) === norm(prompt)) return await submitChatBox(target);
+      if (autoSend && normalizeDraft(draft) === normalizeDraft(prompt)) return await submitChatBox(target);
       return { ok: false, draftBlocked: true };
     }
     // Rich editors (ProseMirror, Quill) turn newlines into paragraphs, so compare text with whitespace collapsed.
     // HTML <textarea> normalizes CRLF/CR line endings to LF on assignment, so normalize line endings when comparing.
-    const same = textarea ? text => String(text).replace(/\r\n?/g, '\n') : text => String(text).replace(/\s+/g, ' ').trim();
-    if (same(draft).includes(same(prompt)) && !(Array.isArray(images) && images.length)) return { already: true };
+    const same = textarea ? text => String(text).replace(/\r\n?/g, '\n') : normalizeDraft;
+    const rawPrompt = Number.isInteger(rawPromptLength) && rawPromptLength > 0 && rawPromptLength < prompt.length
+      ? prompt.slice(0, rawPromptLength) : prompt;
+    if (same(draft).includes(same(rawPrompt)) && !(Array.isArray(images) && images.length)) return { already: true };
     const addition = (draft.trim() ? '\n\n' : '') + prompt + (appendTaskMarker && !draft.trim() ? '\n\nMY TASK: ' : '');
     if (bytes(draft + addition) > LIMIT) throw Error('Draft plus context exceeds 2 MB. Select fewer files.');
     if (textarea && target.maxLength >= 0 && (draft + addition).length > target.maxLength) throw Error('The chat box length limit would be exceeded. Select fewer files.');
@@ -411,11 +413,12 @@
     const reqText = extractRequestText(scope);
     const requests = fileRequests(reqText);
     const dirs = dirRequests ? dirRequests(reqText) : [];
+    const rags = ragRequests ? ragRequests(reqText) : [];
     const execRequests = execRequestsFromScope ? execRequestsFromScope(scope, reqText) : [];
     let files = [];
     try { files = filesFromReply(scope, { parse, headerPath, validateFiles, inventoryPaths }); }
-    catch (error) { if (!requests.length && !dirs.length && !execRequests.length) throw error; }
-    return { files, requests, dirRequests: dirs, execRequests, replyId: replyIds.get(scope) };
+    catch (error) { if (!requests.length && !dirs.length && !rags.length && !execRequests.length) throw error; }
+    return { files, requests, dirRequests: dirs, ragRequests: rags, execRequests, replyId: replyIds.get(scope) };
   }
 
   // Complete code blocks inside the current page selection, or the selected text.
@@ -475,12 +478,131 @@
     return 1_000_000;
   }
 
-  function status(inventoryPaths = [], { sawGeneration = false } = {}) {
+  function detectCurrentModel() {
+    try {
+      const selectors = [
+        'ms-model-selector button',
+        'ms-model-selector-v3 button',
+        'button[data-testid*="model-selector" i]',
+        'button[aria-label*="model" i]',
+        '.model-selector-card'
+      ];
+      for (const sel of selectors) {
+        for (const el of document.querySelectorAll(sel) || []) {
+          if (!isBackgroundVisible(el)) continue;
+          const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (txt && txt.length <= 120) return txt.slice(0, 80);
+        }
+      }
+    } catch {}
+    return '';
+  }
+
+  function computeGenProgressKey(tokenUsage) {
+    try {
+      const turns = document.querySelectorAll?.('ms-chat-turn')?.length || 0;
+      const lastTurn = turns ? document.querySelectorAll('ms-chat-turn')[turns - 1] : null;
+      const turnLen = lastTurn ? (lastTurn.innerText || lastTurn.textContent || '').length : 0;
+      const thoughtLen = lastTurn
+        ? [...(lastTurn.querySelectorAll?.('ms-thought-chunk, .thought-container, .thinking-container') || [])]
+            .reduce((sum, n) => sum + (n.innerText || n.textContent || '').length, 0)
+        : 0;
+      return `${turns}:${turnLen}:${thoughtLen}:${tokenUsage?.used || 0}`;
+    } catch {
+      return `0:0:0:${tokenUsage?.used || 0}`;
+    }
+  }
+
+  function stopGeneration() {
+    const stopSel = [
+      'button[aria-label="Stop generating"]', 'button[aria-label="Stop response"]',
+      'button[aria-label="Stop generating response"]', 'button[aria-label="Stop streaming"]',
+      'button[aria-label="Stop answering"]', 'button[aria-label="Stop"]',
+      'button[data-testid="stop-button"]'
+    ].join(',');
+    for (const btn of document.querySelectorAll?.(stopSel) || []) {
+      if (isBackgroundVisible(btn) && !btn.disabled) {
+        btn.click();
+        return { ok: true, clicked: 'stop-selector' };
+      }
+    }
+    for (const runBtn of document.querySelectorAll?.('ms-run-button') || []) {
+      const btns = [runBtn, ...(runBtn.shadowRoot ? runBtn.shadowRoot.querySelectorAll('button') : runBtn.querySelectorAll('button'))];
+      for (const btn of btns) {
+        const cls = String(btn.className ?? btn.getAttribute?.('class') ?? '');
+        const txt = (btn.innerText || btn.textContent || '').trim();
+        if (isBackgroundVisible(btn) && !btn.disabled && (/\b(?:stoppable|running)\b/i.test(cls) || /\bstop\b/i.test(txt))) {
+          btn.click();
+          return { ok: true, clicked: 'ms-run-button' };
+        }
+      }
+    }
+    return { ok: false, error: 'No active Stop button found.' };
+  }
+
+  const PAID_MODEL_RE = /\b(?:paid|api\s*key|upgrade|billing|add\s+key|credit\s+card|enterprise|carbon)\b/i;
+
+  async function switchModel({ candidates = [], triedModels = [] } = {}) {
+    const list = (Array.isArray(candidates) ? candidates : []).map(s => String(s || '').trim()).filter(Boolean);
+    if (!list.length) return { ok: false, reason: 'No fallback models configured.' };
+    const triedSet = new Set((Array.isArray(triedModels) ? triedModels : []).map(s => String(s || '').toLowerCase().trim()).filter(Boolean));
+    const current = detectCurrentModel();
+    const curLower = current.toLowerCase();
+    const triggerSelectors = [
+      'ms-model-selector button',
+      'ms-model-selector-v3 button',
+      'button[data-testid*="model-selector" i]',
+      'button[aria-label*="model" i]',
+      '.model-selector-card'
+    ];
+    let trigger = null;
+    for (const sel of triggerSelectors) {
+      for (const el of document.querySelectorAll(sel) || []) {
+        if (isBackgroundVisible(el) && !el.disabled) { trigger = el; break; }
+      }
+      if (trigger) break;
+    }
+    if (!trigger) return { ok: false, reason: 'Model selector button not found on page.' };
+    trigger.click();
+    await new Promise(r => setTimeout(r, 350));
+    const optionSel = '[role="option"], [role="menuitem"], mat-option, ms-model-carousel-row, .model-option, button[data-model-id]';
+    const options = [...(document.querySelectorAll?.(optionSel) || [])].filter(el => isBackgroundVisible(el) && !el.disabled && el.getAttribute?.('aria-disabled') !== 'true');
+    for (const want of list) {
+      const wantLower = want.toLowerCase();
+      if (triedSet.has(wantLower) || (curLower && curLower.includes(wantLower))) continue;
+      const match = options.find(opt => {
+        const label = (opt.innerText || opt.textContent || opt.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim();
+        if (!label || PAID_MODEL_RE.test(label)) return false;
+        const low = label.toLowerCase();
+        if ([...triedSet].some(t => t && low.includes(t))) return false;
+        return low.includes(wantLower);
+      });
+      if (match) {
+        const chosenLabel = (match.innerText || match.textContent || want).replace(/\s+/g, ' ').trim().slice(0, 80);
+        match.click();
+        await new Promise(r => setTimeout(r, 400));
+        return { ok: true, model: chosenLabel, previousModel: current };
+      }
+    }
+    try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); } catch {}
+    return { ok: false, reason: 'No untried non-paid fallback model found in model picker.', previousModel: current };
+  }
+
+  function status(inventoryPaths = [], { sawGeneration = false, draftCandidate = null } = {}) {
     const tokenUsage = readTokenUsage(document) || { used: estimateChatTokens(document), limit: siteDefaultTokenLimit(), source: 'estimated' };
     const originalTask = extractOriginalTask(document);
+    const currentModel = detectCurrentModel();
+    const genProgressKey = computeGenProgressKey(tokenUsage);
     const draftNonEmpty = getDraftNonEmpty();
     let draftText = '';
-    try { if (draftNonEmpty) draftText = readBoxText(chatTarget || availableChatBoxes()[0]).slice(0, 300); } catch {}
+    let draftMatches = false;
+    try {
+      if (draftNonEmpty) {
+        const draft = readBoxText(chatTarget || availableChatBoxes()[0]);
+        draftText = draft.slice(0, 300);
+        draftMatches = typeof draftCandidate === 'string' && normalizeDraft(draft) === normalizeDraft(draftCandidate);
+      }
+    } catch {}
     let scope = null;
     let generating = false;
     let hasReply = false;
@@ -500,6 +622,7 @@
       const globalErr = !generating ? detectReplyErrorInfo(null, document) : null;
       const errMsg = globalErr?.msg || (!generating && sawGeneration ? 'Model reply missing after run stopped' : '');
       const errType = globalErr?.type || (!generating && sawGeneration ? 'retryable' : '');
+      const errSource = globalErr?.source || (!generating && sawGeneration ? 'missing_reply' : '');
       return {
         generating,
         hasReply: false,
@@ -507,15 +630,21 @@
         replyFingerprint: '',
         requests: [],
         dirRequests: [],
+        ragRequests: [],
         execRequests: [],
         files: [],
         replyText: '',
         replyError: errMsg,
         replyErrorType: errType,
+        replyErrorSource: errSource,
+        replyErrorResetMs: globalErr?.resetMs || null,
+        currentModel,
+        genProgressKey,
         originalTask,
         tokenUsage,
         draftNonEmpty,
-        draftText
+        draftText,
+        draftMatches
       };
     }
     if (!replyIds.has(scope)) replyIds.set(scope, nextReplyId++);
@@ -523,14 +652,17 @@
     const reqText = extractRequestText(scope);
     const requests = fileRequests(reqText);
     const dirs = dirRequests ? dirRequests(reqText) : [];
+    const rags = ragRequests ? ragRequests(reqText) : [];
     const execRequests = execRequestsFromScope ? execRequestsFromScope(scope, reqText) : [];
-    const errInfo = (requests.length || dirs.length || execRequests.length) ? null : detectReplyErrorInfo(scope, document, { sawGeneration });
+    const oversizedExec = Boolean(hasOversizedExecBlock?.(scope));
+    const hasUnparsedExec = !execRequests.length && !hasFencedExecHeader?.(scope) && !!hasUnparsedExecCode?.(reqText);
+    const errInfo = (requests.length || dirs.length || rags.length || execRequests.length) ? null : detectReplyErrorInfo(scope, document, { sawGeneration });
     let files = [];
     try { files = filesFromReply(scope, { parse, headerPath, validateFiles, inventoryPaths }); } catch {}
     const replyText = fullText.length <= 12000
       ? fullText
       : `${fullText.slice(0, 4000)}\n...\n${fullText.slice(-8000)}`;
-    const fpKeys = [...requests, ...dirs.map(d => 'DIR:' + d), ...execRequests.map(x => 'EXEC:' + x.fp)];
+    const fpKeys = [...requests, ...dirs.map(d => 'DIR:' + d), ...rags.map(q => 'RAG:' + q), ...execRequests.map(x => 'EXEC:' + x.fp)];
     return {
       generating,
       hasReply: true,
@@ -538,15 +670,23 @@
       replyFingerprint: fingerprintReply(fpKeys, fullText),
       requests,
       dirRequests: dirs,
+      ragRequests: rags,
       execRequests,
+      oversizedExec,
+      hasUnparsedExec,
       files,
       replyText,
       replyError: errInfo?.msg || '',
       replyErrorType: errInfo?.type || '',
+      replyErrorSource: errInfo?.source || '',
+      replyErrorResetMs: errInfo?.resetMs || null,
+      currentModel,
+      genProgressKey,
       originalTask,
       tokenUsage,
       draftNonEmpty,
-      draftText
+      draftText,
+      draftMatches
     };
   }
 
@@ -556,12 +696,15 @@
       autoSend: !!msg.autoSend,
       rejectNonEmptyDraft: !!msg.rejectNonEmptyDraft,
       appendTaskMarker: msg.appendTaskMarker !== undefined ? !!msg.appendTaskMarker : !msg.autoSend,
-      images: Array.isArray(msg.images) ? msg.images : null
+      images: Array.isArray(msg.images) ? msg.images : null,
+      rawPromptLength: msg.rawPromptLength
     }),
     attach: async msg => attachImages(await resolveChatTarget(), msg.images || []),
     choose: () => chooseChatBox(),
     latest: msg => latestReply(msg.inventoryPaths || []),
-    status: msg => status(msg.inventoryPaths || [], { sawGeneration: !!msg.sawGeneration }),
+    status: msg => status(msg.inventoryPaths || [], { sawGeneration: !!msg.sawGeneration, draftCandidate: msg.draftCandidate }),
+    stopGeneration: () => stopGeneration(),
+    switchModel: msg => switchModel({ candidates: msg.candidates, triedModels: msg.triedModels }),
     selectedFiles: () => ({ files: selectedFiles() }),
     selectedText: () => {
       const text = window.getSelection()?.toString();
