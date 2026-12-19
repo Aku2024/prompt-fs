@@ -5,7 +5,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, createHash } = require('node:crypto');
 const { spawn, execFile, execFileSync } = require('node:child_process');
 const { isSafeRelativePath, resolvePxpipeBin, runPxpipe, normalizePxpipeModel, defaultPxpipeModel } = require('./pxpipe-shared.cjs');
 
@@ -39,6 +39,8 @@ const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json');
 const LOG_DIR = path.join(CONFIG_DIR, 'logs');
 const HOST_LOG_PATH = path.join(LOG_DIR, 'host.jsonl');
 const PANEL_LOG_PATH = path.join(LOG_DIR, 'panel.jsonl');
+const HANDOFFS_DIR = path.join(CONFIG_DIR, 'handoffs');
+const HANDOFF_MAX_BYTES = 256 * 1024;
 
 function redactSecrets(text) {
   let s = String(text ?? '');
@@ -1096,6 +1098,182 @@ function handleLogClear(id) {
     }
   }
   sendMessage({ id, ok: true, cleared: true, logDir: LOG_DIR });
+}
+
+// ---- Shared cross-profile handoff records (<CONFIG_DIR>/handoffs/) ---------
+function safeHandoffKey(folder) {
+  const raw = String(folder || '').trim();
+  if (!raw) return '';
+  const slug = raw.normalize('NFC').toLowerCase().replace(/[^a-z0-9._-]+/g, '_').replace(/^[_.-]+|[_.-]+$/g, '').slice(0, 48) || 'folder';
+  const hash = createHash('sha256').update(raw).digest('hex').slice(0, 12);
+  return `${slug}-${hash}`;
+}
+
+function sanitizeHandoffUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'https:') return '';
+    return redactSecrets(u.href).slice(0, 2000);
+  } catch {
+    return '';
+  }
+}
+
+function writeFileAtomic(targetPath, content, { mode = 0o600 } = {}) {
+  const dirPath = path.dirname(targetPath);
+  fs.mkdirSync(dirPath, { recursive: true });
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(dirPath, 0o700); } catch {}
+  }
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(tmpPath, mode); } catch {}
+    }
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        fs.renameSync(tmpPath, targetPath);
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        if ((e.code === 'EPERM' || e.code === 'EBUSY' || e.code === 'EACCES') && attempt < 3) {
+          sleepSync(25 * (attempt + 1));
+          continue;
+        }
+        throw e;
+      }
+    }
+    if (lastErr) throw lastErr;
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(targetPath, mode); } catch {}
+    }
+  } catch (e) {
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+    throw e;
+  }
+}
+
+function normalizeHandoffRecord(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const folder = String(raw.folder || '').trim().slice(0, 200);
+  const promptText = redactSecrets(String(raw.promptText || ''));
+  if (!folder || !promptText.trim()) return null;
+  const sectorNum = Math.max(1, Math.min(10_000, Math.round(Number(raw.sectorNum) || 2)));
+  const createdAtDate = raw.createdAt ? new Date(raw.createdAt) : new Date();
+  const createdAt = Number.isFinite(createdAtDate.getTime()) ? createdAtDate.toISOString() : new Date().toISOString();
+  const rec = {
+    version: 1,
+    folder,
+    sectorNum,
+    reason: redactSecrets(String(raw.reason || 'handoff')).trim().slice(0, 80) || 'handoff',
+    createdAt,
+    usedTokens: Math.max(0, Math.round(Number(raw.usedTokens) || 0)),
+    branch: redactSecrets(String(raw.branch || '')).trim().slice(0, 200),
+    commitCount: Math.max(0, Math.round(Number(raw.commitCount) || 0)),
+    originalTask: redactSecrets(String(raw.originalTask || '')).slice(0, 2000),
+    promptText,
+    sourceUrl: sanitizeHandoffUrl(raw.sourceUrl),
+    targetUrl: sanitizeHandoffUrl(raw.targetUrl)
+  };
+  let truncated = false;
+  let json = JSON.stringify(rec, null, 2) + '\n';
+  if (Buffer.byteLength(json, 'utf8') > HANDOFF_MAX_BYTES) {
+    truncated = true;
+    const suffix = '\n...[truncated]';
+    const overhead = Buffer.byteLength(JSON.stringify({ ...rec, promptText: '' }, null, 2) + '\n', 'utf8');
+    const budget = Math.max(0, HANDOFF_MAX_BYTES - overhead - 200);
+    if (budget <= 0) return null;
+    let trimmed = rec.promptText.slice(0, budget);
+    while (trimmed.length > 0 && Buffer.byteLength(JSON.stringify({ ...rec, promptText: trimmed + suffix }, null, 2) + '\n', 'utf8') > HANDOFF_MAX_BYTES) {
+      trimmed = trimmed.slice(0, Math.max(0, trimmed.length - 512));
+    }
+    rec.promptText = trimmed + suffix;
+    json = JSON.stringify(rec, null, 2) + '\n';
+  }
+  if (Buffer.byteLength(json, 'utf8') > HANDOFF_MAX_BYTES) return null;
+  return { record: rec, json, truncated };
+}
+
+function saveHandoffRecord(raw) {
+  const rawPromptLen = Buffer.byteLength(String(raw?.promptText || ''), 'utf8');
+  if (rawPromptLen > HANDOFF_MAX_BYTES * 4) {
+    throw new Error(`Handoff payload too large (${rawPromptLen} bytes).`);
+  }
+  const normalized = normalizeHandoffRecord(raw);
+  if (!normalized) throw new Error('Invalid handoff record (requires folder and promptText).');
+  const key = safeHandoffKey(normalized.record.folder);
+  if (!key) throw new Error('Invalid handoff folder name.');
+  const dirResolved = path.resolve(HANDOFFS_DIR);
+  const filePath = path.resolve(dirResolved, key + '.json');
+  if (!filePath.startsWith(dirResolved + path.sep)) throw new Error('Invalid handoff path.');
+  withFileLock(filePath + '.lock', () => {
+    writeFileAtomic(filePath, normalized.json, { mode: 0o600 });
+  });
+  return { key, bytes: Buffer.byteLength(normalized.json, 'utf8'), truncated: normalized.truncated, handoff: normalized.record };
+}
+
+function readHandoffFile(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size > HANDOFF_MAX_BYTES + 1024) return null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (typeof parsed.folder !== 'string' || !parsed.folder.trim()) return null;
+    if (typeof parsed.promptText !== 'string' || !parsed.promptText.trim()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function loadHandoffRecord(folder = '') {
+  const trimmedFolder = String(folder || '').trim();
+  const dirResolved = path.resolve(HANDOFFS_DIR);
+  if (trimmedFolder) {
+    const key = safeHandoffKey(trimmedFolder);
+    if (!key) return null;
+    const filePath = path.resolve(dirResolved, key + '.json');
+    if (!filePath.startsWith(dirResolved + path.sep)) return null;
+    return readHandoffFile(filePath);
+  }
+  let entries;
+  try { entries = fs.readdirSync(dirResolved, { withFileTypes: true }); } catch { return null; }
+  let best = null;
+  let bestMs = -1;
+  for (const ent of entries) {
+    if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+    const filePath = path.resolve(dirResolved, ent.name);
+    if (!filePath.startsWith(dirResolved + path.sep)) continue;
+    const rec = readHandoffFile(filePath);
+    if (!rec) continue;
+    const ts = Date.parse(rec.createdAt || '') || 0;
+    if (!best || ts > bestMs) { best = rec; bestMs = ts; }
+  }
+  return best;
+}
+
+function handleHandoffSave(id, msg) {
+  try {
+    const saved = saveHandoffRecord(msg?.handoff || msg);
+    logHost('info', 'handoff.save', { folder: saved.handoff.folder, sectorNum: saved.handoff.sectorNum, bytes: saved.bytes, truncated: saved.truncated });
+    sendMessage({ id, ok: true, key: saved.key, bytes: saved.bytes, truncated: saved.truncated, handoff: saved.handoff });
+  } catch (e) {
+    sendMessage({ id, ok: false, error: redactSecrets(e.message || String(e)) });
+  }
+}
+
+function handleHandoffLoad(id, msg) {
+  try {
+    const handoff = loadHandoffRecord(msg?.folder || '');
+    sendMessage({ id, ok: true, handoff: handoff || null });
+  } catch (e) {
+    sendMessage({ id, ok: false, error: redactSecrets(e.message || String(e)) });
+  }
 }
 
 // ---- Git auto-branch helpers (in-place branch, never discards dirty edits) ---
@@ -3687,6 +3865,8 @@ function handleMessage(msg) {
       case 'logTail': return handleLogTail(id, msg);
       case 'logStats': return handleLogStats(id, msg);
       case 'logClear': return handleLogClear(id);
+      case 'handoffSave': return handleHandoffSave(id, msg);
+      case 'handoffLoad': return handleHandoffLoad(id, msg);
       default:
         logHost('warn', 'host.unknown_action', { action: String(msg.action || '') });
         return sendMessage({ id, ok: false, error: 'Unknown host action: ' + String(msg.action || '') });
@@ -3809,5 +3989,12 @@ module.exports = {
   stripExecHeartbeats,
   applyColabExecHeartbeat,
   buildColabExecWrapper,
+  HANDOFFS_DIR,
+  HANDOFF_MAX_BYTES,
+  safeHandoffKey,
+  saveHandoffRecord,
+  loadHandoffRecord,
+  handleHandoffSave,
+  handleHandoffLoad,
   __setSendMessageForTest: fn => { if (typeof fn === 'function') sendMessage = fn; }
 };
