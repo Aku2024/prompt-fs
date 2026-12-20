@@ -987,9 +987,9 @@ test('shared/context/replies parse Colab directives, ignore thoughts, and gate c
 
   // Context line present only when colabEnabled: true
   const offCtx = p.buildContext({ folder: 'demo', colabEnabled: false });
-  assert.doesNotMatch(offCtx, /Colab sandbox available/);
+  assert.doesNotMatch(offCtx, /Colab available/);
   const onCtx = p.buildContext({ folder: 'demo', colabEnabled: true, colabMaxProfile: 't4', colabIdleMin: 20 });
-  assert.match(onCtx, /Colab sandbox available: COLAB_START:.*\(max: t4\).*20 idle min/);
+  assert.match(onCtx, /Colab available \(auto-start profiles: cpu, cpu-highmem, t4\): COLAB_START:.*Idle auto-stop: 20m/);
 
   // Result prompt format
   const resPrompt = p.buildExecResultPrompt({ kind: 'cmd', code: 'echo 1', target: 'colab', session: 'pfs-cpu-1', exitCode: 0, durationMs: 42, stdout: '1\n' });

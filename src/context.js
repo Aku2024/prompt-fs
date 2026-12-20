@@ -100,6 +100,9 @@
   function buildContext({ folder, files = [], dirs = [], ragResults = [], tree, followUp = false, unavailable = [], unavailableDirs = [], execEnabled = false, ragEnabled = false, colabEnabled = false, colabMaxProfile = 't4', colabIdleMin = 20, dirtyFiles = [] }) {
     const hasDirs = Array.isArray(dirs) && dirs.length > 0;
     const hasRag = Array.isArray(ragResults) && ragResults.length > 0;
+    const colabProfileOrder = ['cpu', 'cpu-highmem', 't4', 't4-highmem', 'l4', 'a100', 'h100'];
+    const colabMaxIdx = colabProfileOrder.indexOf(colabMaxProfile);
+    const allowedColabProfiles = colabProfileOrder.slice(0, (colabMaxIdx >= 0 ? colabMaxIdx : colabProfileOrder.indexOf('t4')) + 1);
     const extraFollow = [
       ...(ragEnabled ? ['RAG_SEARCH:'] : []),
       ...(execEnabled ? ['RUN_CMD: / RUN_CODE:'] : []),
@@ -137,7 +140,7 @@
         '  - Tip: batch multiple independent read-only checks into one RUN_CODE script instead of emitting many separate RUN_CMD lines.'
       ] : []),
       ...(colabEnabled ? [
-        `- Colab sandbox available: COLAB_START: cpu|cpu-highmem|t4|l4 (max: ${colabMaxProfile}), then COLAB_SYNC, then RUN_CMD@colab: / RUN_CODE@colab: python. Repo lands at /content/work. Prefer it for GPU tests, heavy benchmarks, inference; keep quick file checks local. Sessions auto-stop after ${colabIdleMin} idle min; CU caps apply.`
+        `- Colab available (auto-start profiles: ${allowedColabProfiles.join(', ')}): COLAB_START: <profile>, then COLAB_SYNC, then RUN_CMD@colab: / RUN_CODE@colab: python. Repo lands at /content/work. Use Colab for GPU, heavy compute, or large deps; keep quick edits, grep, git, and fast tests local. Idle auto-stop: ${colabIdleMin}m; CU caps apply.`
       ] : []),
       'Use the exact project paths shown below.'
     ];
