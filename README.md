@@ -2,6 +2,8 @@
 
 [![Tests](https://github.com/ishanshaji/prompt-fs/actions/workflows/test.yml/badge.svg)](https://github.com/ishanshaji/prompt-fs/actions/workflows/test.yml)
 
+> **Fork status (`Aku2024/prompt-fs`):** Personal fork of [`ishanshaji/prompt-fs`](https://github.com/ishanshaji/prompt-fs), heavily adapted for **Google AI Studio** with experimental automation (Auto-serve loop, Auto-recover, opt-in Auto-apply git-branch edits, Native Messaging host for guarded `RUN_CMD:`/`RUN_CODE:`, RepoRAG, `pxpipe`, Colab remote sandbox, structured logging, and empirical usage metering). **Not tested across the other chat sites** listed below — treat non-AI Studio sites as untested in this fork.
+
 A Chrome extension that connects AI chat sites to a local project folder.
 
 prompt-fs lives in Chrome's side panel next to your chat. Put project files into your chat draft, then review the AI's changes as red/green diffs and save them to your folder, with undo. No copy-pasting, API key, or local server is needed for core use; optional local helpers add `pxpipe` image export and user-approved `RUN_CMD:` / `RUN_CODE:` execution.
