@@ -1463,11 +1463,11 @@
         pingPromise,
         new Promise((_, rej) => { pingTimer = setTimeout(() => rej(Error('ping timeout')), 5000); })
       ]);
-      if (pong?.ok) return;
+      if (pong?.ok) return { scriptInjected: false };
     } catch {} finally {
       if (pingTimer != null) clearTimeout(pingTimer);
     }
-    try { await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: [...sites.agentFiles] }); }
+    try { await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: [...sites.agentFiles] }); return { scriptInjected: true }; }
     catch (e) { throw /permission|cannot access|must request/i.test(e.message) ? noAccess() : e; }
   }
   async function agentOnTab(tabId, type, payload = {}, knownTab = null, { rpcTimeoutMs = 0 } = {}) {
@@ -1478,10 +1478,19 @@
       try { tab = await chrome.tabs.get(tabId); } catch { tab = null; }
       if (!tab?.id) throw Object.assign(Error('The pinned chat tab was closed.'), { tabGone: true });
     }
-    await ensureAgent(tab);
+    const ensureRes = await ensureAgent(tab);
+    const scriptInjected = Boolean(ensureRes?.scriptInjected);
+    const ensureAgentMs = Math.round(nowMs() - startedAt);
     const timeoutMs = rpcTimeoutMs > 0 ? rpcTimeoutMs : (type === 'status' || type === 'ping' || type === 'stopGeneration' ? 15_000 : 0);
+    const sendStartedAt = nowMs();
     let reply;
     let rpcTimer = null;
+    let slowTimer = null;
+    if (type !== 'choose') {
+      slowTimer = setTimeout(() => {
+        diagLog.warn('agent.rpc_slow', { type, tabId: tab.id, ensureAgentMs, scriptInjected }, Math.round(nowMs() - sendStartedAt));
+      }, 10_000);
+    }
     try {
       const sendPromise = chrome.tabs.sendMessage(tab.id, { to: 'prompt-fs-agent', type, ...payload });
       reply = timeoutMs > 0
@@ -1494,9 +1503,10 @@
         : await sendPromise;
     } catch (e) {
       const msg = e?.message || '';
+      const sendMessageMs = Math.round(nowMs() - sendStartedAt);
       const ms = nowMs() - startedAt;
       diagLog.recordPerf('agent.' + type, ms, false);
-      diagLog.warn('agent.rpc_error', { type, tabId: tab.id, error: msg, rpcTimeout: Boolean(e?.rpcTimeout) }, ms);
+      diagLog.warn('agent.rpc_error', { type, tabId: tab.id, error: msg, ensureAgentMs, sendMessageMs, scriptInjected, rpcTimeout: Boolean(e?.rpcTimeout) }, ms);
       if (/length|exceeded|too large|memory/i.test(msg)) throw Error('Attachment payload exceeded Chrome IPC limit: ' + msg);
       throw Object.assign(Error(e?.rpcTimeout ? msg : 'The chat tab did not answer. Reload it, then try again.'), {
         recoverableTabError: true,
@@ -1504,11 +1514,16 @@
       });
     } finally {
       if (rpcTimer != null) clearTimeout(rpcTimer);
+      if (slowTimer != null) clearTimeout(slowTimer);
     }
+    const sendMessageMs = Math.round(nowMs() - sendStartedAt);
     const ms = nowMs() - startedAt;
     if (reply?.error) {
       diagLog.recordPerf('agent.' + type, ms, false);
-      diagLog.warn('agent.rpc_error', { type, tabId: tab.id, error: reply.error }, ms);
+      diagLog.warn('agent.rpc_error', {
+        type, tabId: tab.id, error: reply.error, ensureAgentMs, sendMessageMs, scriptInjected,
+        ...(reply.sendDiag ? { sendDiag: reply.sendDiag } : {})
+      }, ms);
       if (type === 'fill' && payload.autoSend && reply.sendFailed === true) return reply;
       throw Error(reply.error);
     }

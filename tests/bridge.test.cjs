@@ -717,7 +717,7 @@ test('scan handles multi-MB repos and ~250 KB source files while keeping 2 MB se
   assert.match(h.status(), /exceeds 2 MB/);
 });
 
-function agentHarness({ url = 'https://aistudio.google.com/prompts/test', build } = {}) {
+function agentHarness({ url = 'https://aistudio.google.com/prompts/test', build, MutationObserver } = {}) {
   const doc = {
     clicked: [], queries: [], activeElement: null, listeners: {},
     createElement(tag) { return tag.toLowerCase() === 'textarea' ? new HTMLTextAreaElement(doc) : new Element(tag, doc); },
@@ -770,7 +770,8 @@ function agentHarness({ url = 'https://aistudio.google.com/prompts/test', build 
       opacity: node.style?.opacity || '1'
     }),
     console, TextEncoder, TextDecoder, Map, Set, WeakMap, JSON, Math, Object, Array, String, Number, Error, Promise,
-    setTimeout, clearTimeout
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    ...(MutationObserver ? { MutationObserver } : {})
   };
   vm.createContext(context);
   vm.runInContext(agentScript, context);
@@ -3431,6 +3432,219 @@ test('Auto-serve stays armed across background tab access loss, transient RPC er
   await tick(h);
   assert.equal(h.get('auto-toggle').checked, false, 'persistent hidden empty_turn pauses after 60s');
   assert.match(h.status(), /Empty model response after stop/i);
+});
+
+test('MutationObserver submitChatBox handles outer composer root, delayed late-click, failure-only sendDiag, and aiStudioOnly fallback', async () => {
+  const observers = [];
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; this.target = null; this.disconnected = false; observers.push(this); }
+    observe(target) { this.target = target; }
+    disconnect() { this.disconnected = true; }
+    trigger() { if (!this.disconnected) this.cb([]); }
+  }
+  const makeAiStudioPage = ({ outerBtn = false, clearOnClick = true, extra = () => [] } = {}) => {
+    let runBtn, ta, clicks = 0, keydowns = [];
+    const a = agentHarness({
+      url: 'https://aistudio.google.com/prompts/test',
+      MutationObserver: FakeMutationObserver,
+      build(body, el) {
+        runBtn = el('button', { 'aria-label': 'Run', disabled: true }, 'PRIVATE_BUTTON_TEXT');
+        runBtn.onclick = () => { clicks++; if (clearOnClick) ta.value = ''; };
+        ta = el('textarea', { 'aria-label': 'Prompt input' });
+        ta.addEventListener('keydown', ev => keydowns.push(ev));
+        const inner = outerBtn
+          ? el('ms-prompt-input-wrapper', {}, ta)
+          : el('ms-prompt-input-wrapper', {}, ta, el('ms-run-button', {}, runBtn));
+        const root = outerBtn
+          ? el('ms-chunk-editor', {}, inner, el('ms-run-button', {}, runBtn))
+          : inner;
+        body.append(root, ...extra(el));
+      }
+    });
+    return { a, runBtn, ta, getClicks: () => clicks, getKeydowns: () => keydowns };
+  };
+
+  // 1) waitForSendButton observes outermost composer root (ms-chunk-editor) and wakes on MutationObserver.
+  observers.length = 0;
+  const p1 = makeAiStudioPage({ outerBtn: true });
+  setTimeout(() => {
+    p1.runBtn.disabled = false;
+    for (const o of observers) o.trigger();
+  }, 90);
+  let res = await p1.a.send({ type: 'fill', prompt: 'OUTER_ROOT', autoSend: true, rejectNonEmptyDraft: true });
+  assert.deepEqual(res, { ok: true, sent: true });
+  assert.equal(p1.getClicks(), 1);
+  assert.ok(observers.length >= 1, 'waitForSendButton must create a MutationObserver');
+  assert.ok(observers.some(o => o.target?.tagName === 'MS-CHUNK-EDITOR'));
+  assert.ok(observers.every(o => o.disconnected));
+
+  // 2) ctrlVerified late-click waits >= 400ms before clicking, clicks exactly once, and returns exact { ok: true, sent: true }.
+  observers.length = 0;
+  const p2 = makeAiStudioPage();
+  let clickAtEarlyCheck = -1;
+  p2.ta.addEventListener('keydown', ev => {
+    if (ev.key !== 'Enter' || !ev.ctrlKey) return;
+    // Enable briefly at 150ms -> must NOT be clicked yet before 400ms.
+    setTimeout(() => {
+      p2.runBtn.disabled = false;
+      for (const o of observers) o.trigger();
+      clickAtEarlyCheck = p2.getClicks();
+    }, 150);
+    // Keep checking after 450ms -> single-shot click must happen once.
+    setTimeout(() => {
+      for (const o of observers) o.trigger();
+    }, 450);
+    setTimeout(() => {
+      for (const o of observers) o.trigger();
+    }, 550);
+  });
+  res = await p2.a.send({ type: 'fill', prompt: 'LATE_CLICK', autoSend: true, rejectNonEmptyDraft: true });
+  assert.equal(clickAtEarlyCheck, 0, 'ctrlVerified must not click Run button before 400ms');
+  assert.equal(p2.getClicks(), 1, 'late click must fire exactly once');
+  assert.deepEqual(res, { ok: true, sent: true });
+
+  // 3) Failure-only sendDiag preserves exact error text, omits raw textContent, and survives sanitizeLogData with no [max-depth].
+  observers.length = 0;
+  const p3 = makeAiStudioPage();
+  res = await p3.a.send({ type: 'fill', prompt: 'FAIL_DIAG', autoSend: true, rejectNonEmptyDraft: true });
+  assert.equal(res.ok, false);
+  assert.equal(res.sendFailed, true);
+  assert.equal(res.error, 'Could not find an enabled Send/Run button or submit the chat box.');
+  assert.ok(res.sendDiag && Array.isArray(res.sendDiag.candidates));
+  assert.ok(res.sendDiag.candidates.length >= 1);
+  assert.ok(res.sendDiag.candidates.every(c => typeof c === 'string' && !c.includes('PRIVATE_BUTTON_TEXT')));
+  const h = harness();
+  const sanitized = h.context.promptFs.sanitizeLogData({
+    type: 'fill', tabId: 1, error: res.error, ensureAgentMs: 1, sendMessageMs: 3200, scriptInjected: false, sendDiag: res.sendDiag
+  });
+  assert.doesNotMatch(JSON.stringify(sanitized), /\[max-depth\]/);
+  assert.doesNotMatch(JSON.stringify(sanitized), /PRIVATE_BUTTON_TEXT/);
+  assert.equal(sanitized.sendDiag.candCount, res.sendDiag.candCount);
+  assert.ok(Array.isArray(sanitized.sendDiag.candidates) && sanitized.sendDiag.candidates.length >= 1);
+
+  // 4) When composer candidate is disabled, document-level fallback uses aiStudioOnly and skips ms-chat-turn (including shadow-DOM ms-run-button).
+  observers.length = 0;
+  let genericClicks = 0, turnRunClicks = 0, shadowTurnRunClicks = 0, realRunClicks = 0;
+  const p4 = makeAiStudioPage({
+    extra: el => {
+      const generic = el('button', { type: 'submit', 'aria-label': 'Unrelated Submit' }, 'Save');
+      generic.onclick = () => { genericClicks++; p4.ta.value = ''; };
+      const turnRun = el('button', { 'aria-label': 'Run' }, 'Run');
+      turnRun.onclick = () => { turnRunClicks++; p4.ta.value = ''; };
+      const shadowHost = el('ms-run-button', {});
+      const shadowTurnBtn = el('button', { 'aria-label': 'Run' }, 'Run');
+      shadowTurnBtn.onclick = () => { shadowTurnRunClicks++; p4.ta.value = ''; };
+      shadowTurnBtn.getRootNode = () => ({ host: shadowHost });
+      shadowHost.shadowRoot = {
+        host: shadowHost,
+        children: [shadowTurnBtn],
+        querySelectorAll: sel => [shadowTurnBtn].filter(b => b.matches(sel))
+      };
+      const realRun = el('button', { 'aria-label': 'Run' }, 'Run');
+      realRun.onclick = () => { realRunClicks++; p4.ta.value = ''; };
+      return [
+        el('form', {}, generic),
+        el('ms-chat-turn', {}, el('ms-run-button', {}, turnRun), shadowHost),
+        el('div', { class: 'toolbar' }, el('ms-run-button', {}, realRun))
+      ];
+    }
+  });
+  res = await p4.a.send({ type: 'fill', prompt: 'FALLBACK_SCOPED', autoSend: true, rejectNonEmptyDraft: true });
+  assert.deepEqual(res, { ok: true, sent: true });
+  assert.equal(genericClicks, 0, 'must not click GENERIC_SEND outside composer');
+  assert.equal(turnRunClicks, 0, 'must not click ms-run-button inside ms-chat-turn');
+  assert.equal(shadowTurnRunClicks, 0, 'must not click shadow-DOM ms-run-button inside ms-chat-turn');
+  assert.equal(realRunClicks, 1, 'must click enabled ms-run-button outside ms-chat-turn');
+
+  // 5) Light-DOM GENERIC_SEND inside composer must NOT override an enabled shadow-DOM AI Studio button.
+  observers.length = 0;
+  let formGenericClicks = 0, customShadowAiClicks = 0;
+  const p5 = agentHarness({
+    url: 'https://aistudio.google.com/prompts/test',
+    MutationObserver: FakeMutationObserver,
+    build(body, el) {
+      const ta = el('textarea', { 'aria-label': 'Prompt input' });
+      const generic = el('button', { type: 'submit', 'aria-label': 'Generic Submit' }, 'Submit');
+      generic.onclick = () => { formGenericClicks++; ta.value = ''; };
+      const shadowWrapper = el('div', { class: 'shadow-wrapper' });
+      const aiHost = el('ms-run-button', {});
+      const aiShadowBtn = el('button', { 'aria-label': 'Run' }, 'Run');
+      aiShadowBtn.onclick = () => { customShadowAiClicks++; ta.value = ''; };
+      aiShadowBtn.getRootNode = () => ({ host: aiHost });
+      aiHost.shadowRoot = {
+        host: aiHost,
+        children: [aiShadowBtn],
+        querySelectorAll: sel => [aiShadowBtn].filter(b => b.matches(sel))
+      };
+      shadowWrapper.shadowRoot = {
+        host: shadowWrapper,
+        children: [aiHost],
+        querySelectorAll: sel => [aiHost, aiShadowBtn].filter(n => n.matches(sel))
+      };
+      body.append(el('form', {}, ta, generic, shadowWrapper));
+    }
+  });
+  res = await p5.send({ type: 'fill', prompt: 'SHADOW_PRIORITY', autoSend: true, rejectNonEmptyDraft: true });
+  assert.deepEqual(res, { ok: true, sent: true });
+  assert.equal(formGenericClicks, 0, 'light-DOM GENERIC_SEND must not override shadow-DOM AI Studio button');
+  assert.equal(customShadowAiClicks, 1, 'must prefer shadow-DOM AI Studio Run button');
+
+  // 6) btn-found verification failure returns sendDiag.btnClickMs, lateClicked: false, and labels shadow-DOM ms-run-button.
+  observers.length = 0;
+  const p6 = agentHarness({
+    url: 'https://aistudio.google.com/prompts/test',
+    MutationObserver: FakeMutationObserver,
+    build(body, el) {
+      const ta = el('textarea', { 'aria-label': 'Prompt input' });
+      const runHost = el('ms-run-button', {});
+      const runBtn = el('button', { 'aria-label': 'Run' }, 'Run');
+      runBtn.onclick = () => {}; // Intentionally do not clear draft or start generating.
+      runBtn.getRootNode = () => ({ host: runHost });
+      runHost.shadowRoot = {
+        host: runHost,
+        children: [runBtn],
+        querySelectorAll: sel => [runBtn].filter(b => b.matches(sel))
+      };
+      body.append(el('ms-prompt-input-wrapper', {}, ta, runHost));
+    }
+  });
+  res = await p6.send({ type: 'fill', prompt: 'BTN_VERIFY_FAIL', autoSend: true, rejectNonEmptyDraft: true });
+  assert.equal(res.ok, false);
+  assert.equal(res.sendFailed, true);
+  assert.equal(res.error, 'Submit did not start generation — check Run button.');
+  assert.equal(res.sendDiag.lateClicked, false);
+  assert.equal(typeof res.sendDiag.btnClickMs, 'number');
+  assert.ok(res.sendDiag.candidates.some(c => c.startsWith('ms-run-button>button[Run]')));
+
+  // 7) panel.js agentOnTab logs integer ensureAgentMs/sendMessageMs, scriptInjected, and sendDiag on sendFailed.
+  const hp = harness();
+  hp.get('advanced').open = true;
+  await hp.link(new Directory('project', { 'a.js': 'a()\n' }));
+  const tab = { id: 9, url: 'https://aistudio.google.com/prompts/test' };
+  hp.context.chrome.tabs.query = async () => [tab];
+  hp.context.chrome.tabs.get = async () => tab;
+  hp.context.chrome.tabs.sendMessage = async (_tabId, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'status') return {
+      generating: false, hasReply: true, replyId: 1, replyFingerprint: 'req1',
+      requests: ['a.js'], files: [], replyText: 'READ_FILE: a.js', originalTask: 'Audit',
+      tokenUsage: { used: 1000, limit: 1000000, source: 'page' }, draftNonEmpty: false
+    };
+    return {
+      ok: false, sendFailed: true, error: res.error, sendDiag: res.sendDiag
+    };
+  };
+  await startAuto(hp);
+  await hp.context.promptFs.autoStep();
+  await hp.click('diag-refresh');
+  const diagText = hp.get('diag-log').textContent;
+  assert.match(diagText, /agent\.rpc_error/, 'expected agent.rpc_error in diagnostics log');
+  assert.match(diagText, /"ensureAgentMs":\d+(?:,|})/, 'ensureAgentMs must be an integer');
+  assert.match(diagText, /"sendMessageMs":\d+(?:,|})/, 'sendMessageMs must be an integer');
+  assert.match(diagText, /"scriptInjected":false/);
+  assert.match(diagText, /"sendDiag":\{/);
+  assert.match(diagText, /ms-run-button>button\[Run\]/);
+  assert.doesNotMatch(diagText, /\[max-depth\]/);
 });
 
 (async () => {

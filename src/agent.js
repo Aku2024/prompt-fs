@@ -86,11 +86,12 @@
     return roots;
   }
 
-  function collectScopes(root) {
+  function collectScopes(root, { skipSelector = null } = {}) {
     const scopes = [root];
     const seen = new Set(scopes);
     const walk = node => {
       if (!node) return;
+      if (skipSelector && node !== root && node.nodeType === 1 && node.matches?.(skipSelector)) return;
       if (node.shadowRoot && !seen.has(node.shadowRoot)) {
         seen.add(node.shadowRoot);
         scopes.push(node.shadowRoot);
@@ -110,17 +111,27 @@
 
   function isSendButtonReady(btn) {
     if (!isSendButtonCandidate(btn) || btn.disabled || btn.hidden) return false;
-    if (btn.getAttribute?.('aria-disabled') === 'true' || btn.closest?.('[aria-disabled="true"]')) return false;
+    if (btn.getAttribute?.('aria-disabled') === 'true' || closestAcrossShadow(btn, '[aria-disabled="true"]')) return false;
     return isBackgroundVisible(btn);
   }
 
-  function findSendButton(target) {
-    const composerRoots = findComposerRoots(target);
-    const searchRoots = [...composerRoots];
-    let sawComposerCandidate = false;
-    const queryInRoot = root => {
-      const scopes = collectScopes(root);
-      const candidates = [];
+  function closestAcrossShadow(node, selector) {
+    let cur = node;
+    while (cur) {
+      if (cur.nodeType === 1 && cur.matches?.(selector)) return cur;
+      const found = cur.closest?.(selector);
+      if (found) return found;
+      const root = cur.getRootNode?.();
+      if (root && root.host) { cur = root.host; continue; }
+      if (typeof cur.closest === 'function') break;
+      cur = cur.parentElement || null;
+    }
+    return null;
+  }
+
+  function collectSendCandidates(scopes, { aiStudioOnly = false, genericOnly = false, skipChatTurns = false } = {}) {
+    const candidates = [];
+    if (!genericOnly) {
       for (const sel of AI_STUDIO_SEND) {
         for (const scope of scopes) candidates.push(...scope.querySelectorAll(sel));
       }
@@ -129,22 +140,111 @@
           if (runBtn.shadowRoot) candidates.push(...runBtn.shadowRoot.querySelectorAll('button'));
         }
       }
+    }
+    if (!aiStudioOnly) {
       for (const sel of GENERIC_SEND) {
         for (const scope of scopes) candidates.push(...scope.querySelectorAll(sel));
       }
+    }
+    return skipChatTurns ? candidates.filter(btn => !closestAcrossShadow(btn, 'ms-chat-turn')) : candidates;
+  }
+
+  function findSendButton(target) {
+    const composerRoots = findComposerRoots(target);
+    let sawComposerCandidate = false;
+    let inComposer = false;
+    const pickReady = candidates => {
       for (const btn of candidates) {
         if (!isSendButtonCandidate(btn)) continue;
-        if (root !== document) sawComposerCandidate = true;
+        if (inComposer) sawComposerCandidate = true;
         if (isSendButtonReady(btn)) return btn;
       }
       return null;
     };
-    for (const root of searchRoots) {
+    const queryInRoot = (root, opts = {}) => {
+      inComposer = root !== document;
+      // Fast path: check AI Studio buttons in light DOM of root (plus ms-run-button shadow roots) first.
+      const aiLightHit = pickReady(collectSendCandidates([root], { ...opts, aiStudioOnly: true }));
+      if (aiLightHit) return aiLightHit;
+      const scopes = collectScopes(root, { skipSelector: opts.skipChatTurns ? 'ms-chat-turn' : null });
+      const extraScopes = scopes.length > 1 ? scopes.slice(1) : [];
+      if (extraScopes.length) {
+        const aiShadowHit = pickReady(collectSendCandidates(extraScopes, { ...opts, aiStudioOnly: true }));
+        if (aiShadowHit) return aiShadowHit;
+      }
+      if (opts.aiStudioOnly) return null;
+      return pickReady(collectSendCandidates(scopes, { ...opts, genericOnly: true }));
+    };
+    for (const root of composerRoots) {
       const hit = queryInRoot(root);
       if (hit) return hit;
     }
     if (!sawComposerCandidate) return queryInRoot(document);
-    return null;
+    return queryInRoot(document, { aiStudioOnly: true, skipChatTurns: true });
+  }
+
+  function inspectSendButtons(target) {
+    const composerRoots = findComposerRoots(target);
+    const seen = new Set();
+    const all = [];
+    const addFrom = (root, opts = {}) => {
+      const scopes = collectScopes(root, { skipSelector: opts.skipChatTurns ? 'ms-chat-turn' : null });
+      for (const btn of collectSendCandidates(scopes, opts)) {
+        if (seen.has(btn)) continue;
+        seen.add(btn);
+        all.push(btn);
+      }
+    };
+    for (const root of composerRoots) addFrom(root);
+    addFrom(document, { aiStudioOnly: true, skipChatTurns: true });
+    const candidates = all.slice(0, 8).map(btn => {
+      const tag = String(btn.tagName || 'btn').toLowerCase();
+      const inRun = Boolean(closestAcrossShadow(btn, 'ms-run-button'));
+      const name = inRun ? `ms-run-button>${tag}` : tag;
+      const aria = String(btn.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+      const dis = btn.disabled ? 1 : 0;
+      const ariaDis = (btn.getAttribute?.('aria-disabled') === 'true' || Boolean(closestAcrossShadow(btn, '[aria-disabled="true"]'))) ? 1 : 0;
+      const hid = btn.hidden ? 1 : 0;
+      const vis = isBackgroundVisible(btn) ? 1 : 0;
+      const cand = isSendButtonCandidate(btn) ? 1 : 0;
+      let rect = 'na';
+      try {
+        if (btn.getBoundingClientRect) {
+          const r = btn.getBoundingClientRect();
+          rect = `${Math.round(r.width)}x${Math.round(r.height)}`;
+        }
+      } catch {}
+      return `${name}[${aria}] dis=${dis} ariaDis=${ariaDis} hid=${hid} vis=${vis} cand=${cand} ${rect}`;
+    });
+    return {
+      tabHidden: Boolean(document?.hidden === true),
+      composerRoots: composerRoots.length,
+      candCount: all.length,
+      candidates
+    };
+  }
+
+  function createThrottledCheck(fn, intervalMs = 100) {
+    let lastAt = 0;
+    let pending = null;
+    let stopped = false;
+    const force = () => {
+      if (stopped) return;
+      if (pending != null) { clearTimeout(pending); pending = null; }
+      lastAt = Date.now();
+      fn();
+    };
+    const trigger = () => {
+      if (stopped) return;
+      const elapsed = Date.now() - lastAt;
+      if (elapsed >= intervalMs) force();
+      else if (pending == null) pending = setTimeout(force, intervalMs - elapsed);
+    };
+    const stop = () => {
+      stopped = true;
+      if (pending != null) { clearTimeout(pending); pending = null; }
+    };
+    return { trigger, force, stop };
   }
 
   async function waitForSendButton(target, timeoutMs = 2000) {
@@ -152,22 +252,38 @@
     if (btn) return btn;
     if (typeof MutationObserver === 'function') {
       return await new Promise(resolve => {
-        const root = findComposerRoots(target)[0] || document.body || document.documentElement;
+        const composerRoots = findComposerRoots(target);
+        const root = composerRoots.at(-1) || document.body || document.documentElement;
         let done = false;
         const finish = hit => {
           if (done) return;
           done = true;
           clearTimeout(timer);
+          clearInterval(iv);
+          throttled.stop();
+          try { document.removeEventListener?.('visibilitychange', onVis); } catch {}
           try { observer.disconnect(); } catch {}
           resolve(hit);
         };
         const check = () => {
-          const hit = findSendButton(target);
-          if (hit) finish(hit);
+          try {
+            const hit = findSendButton(target);
+            if (hit) finish(hit);
+          } catch {
+            finish(null);
+          }
         };
-        const observer = new MutationObserver(check);
+        const throttled = createThrottledCheck(check, 100);
+        const onVis = () => { if (!document?.hidden) throttled.force(); };
+        const observer = new MutationObserver(throttled.trigger);
+        try { document.addEventListener?.('visibilitychange', onVis); } catch {}
         try { observer.observe(root, { subtree: true, childList: true, attributes: true }); } catch {}
-        const timer = setTimeout(() => finish(findSendButton(target)), timeoutMs);
+        // Coarse fallback poll covers shadow-DOM or external ms-run-button updates missed by the scoped observer.
+        const iv = setInterval(throttled.force, 250);
+        const timer = setTimeout(() => {
+          try { finish(findSendButton(target)); }
+          catch { finish(null); }
+        }, timeoutMs);
       });
     }
     const deadline = Date.now() + timeoutMs;
@@ -180,7 +296,9 @@
 
   async function submitChatBox(target) {
     const prevTurns = document.querySelectorAll?.('ms-chat-turn')?.length || 0;
-    const btn = await waitForSendButton(target, 2000);
+    const btnWaitStart = Date.now();
+    const btn = await waitForSendButton(target, document?.hidden === true ? 4000 : 2000);
+    const waitMs = Date.now() - btnWaitStart;
     const sendCtrlEnter = () => {
       const isAiStudio = /aistudio\.google\.com$/i.test(location?.hostname || '') ||
         !!document.querySelector('ms-prompt-input-wrapper, ms-run-button, ms-chat-turn');
@@ -199,6 +317,7 @@
       return !notCancelled || down?.defaultPrevented;
     };
     if (btn) {
+      const clickStart = Date.now();
       btn.click();
       if (typeof MutationObserver !== 'function') return { ok: true, sent: true };
       const started = () => isGenerating(document) || !readBoxText(target).trim() ||
@@ -214,37 +333,56 @@
           if (done) return;
           done = true;
           clearInterval(iv);
+          throttled.stop();
+          try { document.removeEventListener?.('visibilitychange', onVis); } catch {}
           try { observer.disconnect(); } catch {}
           resolve(ok);
         };
         const check = () => {
-          if (started()) return finish(true);
-          const elapsed = Date.now() - start;
-          if (!triedFallback && elapsed >= 600) {
-            triedFallback = true;
-            fallbackAt = Date.now();
-            sendCtrlEnter();
+          try {
             if (started()) return finish(true);
-            return;
+            const elapsed = Date.now() - start;
+            if (!triedFallback && elapsed >= 600) {
+              triedFallback = true;
+              fallbackAt = Date.now();
+              sendCtrlEnter();
+              if (started()) return finish(true);
+              return;
+            }
+            if (triedFallback && elapsed >= maxWaitMs && (Date.now() - fallbackAt) >= 600) finish(false);
+            else if (!triedFallback && elapsed >= maxWaitMs) finish(false);
+          } catch {
+            finish(false);
           }
-          if (triedFallback && elapsed >= maxWaitMs && (Date.now() - fallbackAt) >= 600) finish(false);
-          else if (!triedFallback && elapsed >= maxWaitMs) finish(false);
         };
-        const observer = new MutationObserver(check);
+        const throttled = createThrottledCheck(check, 100);
+        const onVis = () => { if (!document?.hidden) throttled.force(); };
+        const observer = new MutationObserver(throttled.trigger);
+        try { document.addEventListener?.('visibilitychange', onVis); } catch {}
         try { observer.observe(document.body || document.documentElement, { subtree: true, childList: true, attributes: true }); } catch {}
-        const iv = setInterval(check, 120);
+        const iv = setInterval(throttled.force, 120);
       });
       return verified
         ? { ok: true, sent: true }
-        : { ok: false, sendFailed: true, error: 'Submit did not start generation — check Run button.' };
+        : {
+            ok: false,
+            sendFailed: true,
+            error: 'Submit did not start generation — check Run button.',
+            sendDiag: { ...inspectSendButtons(target), waitMs, btnClickMs: Date.now() - clickStart, lateClicked: false }
+          };
     }
+    const ctrlStart = Date.now();
     const beforeDraft = readBoxText(target);
     sendCtrlEnter();
     const startedCtrl = () => isGenerating(document) || !readBoxText(target).trim() ||
       readBoxText(target) !== beforeDraft ||
       (document.querySelectorAll?.('ms-chat-turn')?.length || 0) > prevTurns;
     if (startedCtrl()) return { ok: true, sent: true };
-    const maxCtrlWaitMs = document?.hidden === true ? 5000 : 1200;
+    let lateClicked = false;
+    let lateClickAt = 0;
+    const isHidden = document?.hidden === true;
+    const lateClickDelayMs = isHidden ? 1500 : 400;
+    const maxCtrlWaitMs = isHidden ? 5000 : 1200;
     const ctrlVerified = typeof MutationObserver === 'function'
       ? await new Promise(resolve => {
           const start = Date.now();
@@ -253,20 +391,47 @@
             if (done) return;
             done = true;
             clearInterval(iv);
+            throttled.stop();
+            try { document.removeEventListener?.('visibilitychange', onVis); } catch {}
             try { observer.disconnect(); } catch {}
             resolve(ok);
           };
           const check = () => {
-            if (startedCtrl()) return finish(true);
-            if (Date.now() - start >= maxCtrlWaitMs) finish(false);
+            try {
+              if (startedCtrl()) return finish(true);
+              const elapsed = Date.now() - start;
+              if (!lateClicked && elapsed >= lateClickDelayMs) {
+                const lateBtn = findSendButton(target);
+                if (lateBtn) {
+                  if (startedCtrl()) return finish(true);
+                  lateClicked = true;
+                  lateClickAt = Date.now();
+                  lateBtn.click();
+                  if (startedCtrl()) return finish(true);
+                  return;
+                }
+              }
+              if (lateClicked && elapsed >= maxCtrlWaitMs && (Date.now() - lateClickAt) >= 600) finish(false);
+              else if (!lateClicked && elapsed >= maxCtrlWaitMs) finish(false);
+            } catch {
+              finish(false);
+            }
           };
-          const observer = new MutationObserver(check);
+          const throttled = createThrottledCheck(check, 100);
+          const onVis = () => { if (!document?.hidden) throttled.force(); };
+          const observer = new MutationObserver(throttled.trigger);
+          try { document.addEventListener?.('visibilitychange', onVis); } catch {}
           try { observer.observe(document.body || document.documentElement, { subtree: true, childList: true, attributes: true }); } catch {}
-          const iv = setInterval(check, 120);
+          const iv = setInterval(throttled.force, 120);
         })
       : (await new Promise(resolve => setTimeout(resolve, maxCtrlWaitMs)), startedCtrl());
     if (ctrlVerified) return { ok: true, sent: true };
-    return { ok: false, sendFailed: true, error: 'Could not find an enabled Send/Run button or submit the chat box.' };
+    return {
+      ok: false,
+      sendFailed: true,
+      error: 'Could not find an enabled Send/Run button or submit the chat box.',
+      sendDiag: { ...inspectSendButtons(target), waitMs, ctrlMs: Date.now() - ctrlStart, lateClicked }
+    };
   }
 
   function clearStaleDraft(expected) {
