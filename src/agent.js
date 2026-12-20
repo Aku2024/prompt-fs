@@ -239,13 +239,47 @@
         : { ok: false, sendFailed: true, error: 'Submit did not start generation — check Run button.' };
     }
     const beforeDraft = readBoxText(target);
-    if (sendCtrlEnter()) return { ok: true, sent: true };
+    const ctrlHandled = sendCtrlEnter();
     await new Promise(resolve => setTimeout(resolve, document?.hidden === true ? 250 : 30));
     const afterDraft = readBoxText(target);
-    if (!afterDraft.trim() || afterDraft !== beforeDraft || isGenerating(document)) {
+    if (!afterDraft.trim() || afterDraft !== beforeDraft || isGenerating(document) ||
+      (document.querySelectorAll?.('ms-chat-turn')?.length || 0) > prevTurns ||
+      ctrlHandled) {
       return { ok: true, sent: true };
     }
     return { ok: false, sendFailed: true, error: 'Could not find an enabled Send/Run button or submit the chat box.' };
+  }
+
+  function clearStaleDraft(expected) {
+    if (typeof expected !== 'string' || !normalizeDraft(expected)) return { ok: true, cleared: false };
+    const target = (chatTarget && usableChatBox(chatTarget)) ? chatTarget : availableChatBoxes()[0];
+    if (!target) return { ok: true, cleared: false };
+    const current = readBoxText(target);
+    if (!current.trim() || normalizeDraft(current) !== normalizeDraft(expected)) {
+      return { ok: true, cleared: false };
+    }
+    const textarea = target.matches?.('textarea');
+    if (textarea) {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      if (setter) setter.call(target, '');
+      else target.value = '';
+      const wrap = target.closest?.('ms-autosize-textarea');
+      if (wrap) wrap.setAttribute('data-value', '');
+      try { target.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'deleteContentBackward' })); } catch {}
+      try { target.dispatchEvent(new Event('change', { bubbles: true, composed: true })); } catch {}
+    } else {
+      try {
+        target.focus?.();
+        const selection = window.getSelection?.(), range = document.createRange?.();
+        if (selection && range) {
+          range.selectNodeContents(target);
+          selection.removeAllRanges();
+          selection.addRange(range);
+          document.execCommand?.('delete', false, null);
+        }
+      } catch {}
+    }
+    return { ok: true, cleared: !readBoxText(target).trim() };
   }
 
   function decodeBase64Bytes(b64) {
@@ -593,7 +627,7 @@
     return { ok: false, reason: 'No untried non-paid fallback model found in model picker.', previousModel: current };
   }
 
-  function status(inventoryPaths = [], { sawGeneration = false, draftCandidate = null } = {}) {
+  function status(inventoryPaths = [], { sawGeneration = false, draftCandidate = null, lastSentCandidate = null } = {}) {
     const tokenUsage = readTokenUsage(document) || { used: estimateChatTokens(document), limit: siteDefaultTokenLimit(), source: 'estimated' };
     const originalTask = extractOriginalTask(document);
     const currentModel = detectCurrentModel();
@@ -601,11 +635,14 @@
     const draftNonEmpty = getDraftNonEmpty();
     let draftText = '';
     let draftMatches = false;
+    let draftMatchesLastSent = false;
     try {
       if (draftNonEmpty) {
         const draft = readBoxText(chatTarget || availableChatBoxes()[0]);
+        const normDraft = normalizeDraft(draft);
         draftText = draft.slice(0, 300);
-        draftMatches = typeof draftCandidate === 'string' && normalizeDraft(draft) === normalizeDraft(draftCandidate);
+        draftMatches = typeof draftCandidate === 'string' && normDraft === normalizeDraft(draftCandidate);
+        draftMatchesLastSent = typeof lastSentCandidate === 'string' && Boolean(normalizeDraft(lastSentCandidate)) && normDraft === normalizeDraft(lastSentCandidate);
       }
     } catch {}
     let scope = null;
@@ -650,6 +687,7 @@
         draftNonEmpty,
         draftText,
         draftMatches,
+        draftMatchesLastSent,
         tabHidden: Boolean(typeof document !== 'undefined' && document?.hidden === true)
       };
     }
@@ -693,6 +731,7 @@
       draftNonEmpty,
       draftText,
       draftMatches,
+      draftMatchesLastSent,
       tabHidden: Boolean(typeof document !== 'undefined' && document?.hidden === true)
     };
   }
@@ -709,7 +748,8 @@
     attach: async msg => attachImages(await resolveChatTarget(), msg.images || []),
     choose: () => chooseChatBox(),
     latest: msg => latestReply(msg.inventoryPaths || []),
-    status: msg => status(msg.inventoryPaths || [], { sawGeneration: !!msg.sawGeneration, draftCandidate: msg.draftCandidate }),
+    status: msg => status(msg.inventoryPaths || [], { sawGeneration: !!msg.sawGeneration, draftCandidate: msg.draftCandidate, lastSentCandidate: msg.lastSentCandidate }),
+    clearDraft: msg => clearStaleDraft(msg.expected),
     stopGeneration: () => stopGeneration(),
     switchModel: msg => switchModel({ candidates: msg.candidates, triedModels: msg.triedModels }),
     selectedFiles: () => ({ files: selectedFiles() }),

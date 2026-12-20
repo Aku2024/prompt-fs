@@ -19,7 +19,7 @@
   let colabOpSeq = 0;
   const colabActiveOps = new Map(); // opId -> { action, progress }
   let colabStatusAt = null, colabStatusRevision = 0, colabOperations = 0;
-  let colabLastSyncAt = null, colabDirtySinceSync = false;
+  let colabLastSyncAt = null, colabDirtySinceSync = false, colabSyncedFolder = '', colabSyncedSession = '';
   const COLAB_POLL_MS = 30_000, COLAB_STATUS_MAX_AGE_MS = 45_000;
   const COLAB_GUIDANCE_HEADER = 'COLAB:';
   let lastDiagHostEntries = [];
@@ -66,6 +66,7 @@
       retryAt: 0,
       retryErrorMsg: '',
       lastResumePrompt: '',
+      lastAutoSentPrompt: '',
       pendingErrorFp: '',
       handledReplies: new Set(),
       deferredRequests: [],
@@ -1283,7 +1284,7 @@
         folder: dir?.name || '',
         cwd: $('exec-root').value.trim() || undefined
       }, { timeoutMs: COLAB_SYNC_TIMEOUT_MS });
-      markColabSynced();
+      markColabSynced(res?.session);
       say(`Synced repo to ${res.session} (${Math.round((res.sizeBytes || 0) / 1024)} KB).`, 'ok');
     } catch (e) {
       say(`Colab sync failed: ${e.message}`, 'error');
@@ -1735,6 +1736,9 @@
     const owned = fresh ? colabState.sessions.filter(s => s.owned === true) : [];
     const activeOwned = owned.find(s => /^(running|active|ready)$/i.test(s.status || '') && (s.startedAt || s.lastExecAt));
     const running = Boolean(activeOwned);
+    const transitional = fresh && owned.length > 0 && !running;
+    const transitionalRaw = String(owned[0]?.status || '').toLowerCase();
+    const transitionalLabel = /^(starting|stopping|busy|initializing|pending|restarting)$/.test(transitionalRaw) ? transitionalRaw : 'transitional';
     const observedAt = fresh ? new Date(colabStatusAt).toISOString() : '';
     const profileRaw = String(activeOwned?.profile || '').toLowerCase();
     const profileLabel = COLAB_PROFILE_LIST.includes(profileRaw) ? profileRaw : 'runtime';
@@ -1748,7 +1752,11 @@
     const fallback = gset.colabFallbackProfile;
     const suggestFallback = failedStart && allowedProfiles.includes(fallback) &&
       COLAB_PROFILE_LIST.indexOf(fallback) < COLAB_PROFILE_LIST.indexOf(failedStart.code);
-    const syncNote = colabLastSyncAt == null
+    const activeSessionName = String(activeOwned?.name || '');
+    const syncMatchesTarget = colabLastSyncAt != null &&
+      colabSyncedFolder === (dir?.name || '') &&
+      (!colabSyncedSession || !activeSessionName || colabSyncedSession === activeSessionName);
+    const syncNote = !syncMatchesTarget
       ? 'not synced yet — run COLAB_SYNC before remote repo jobs'
       : colabDirtySinceSync
       ? 'local edits since last sync — run COLAB_SYNC before remote repo jobs'
@@ -1757,6 +1765,8 @@
     if (!includeFull) {
       const line = running
         ? `${COLAB_GUIDANCE_HEADER} running (${profileLabel}; ${syncNote}).`
+        : transitional
+        ? `${COLAB_GUIDANCE_HEADER} owned runtime transitional (${transitionalLabel}; max ${max}). Wait until running or stopped before remote runs.`
         : fresh && !owned.length
         ? `${COLAB_GUIDANCE_HEADER} none (max ${max}). Keep quick checks local; for GPU/heavy compute use COLAB_START: <profile>, COLAB_SYNC, then RUN_CMD@colab:/RUN_CODE@colab: python.`
         : `${COLAB_GUIDANCE_HEADER} status unverified (max ${max}). Do not assume a runtime is active; start/check before remote runs.`;
@@ -1764,6 +1774,8 @@
     }
     const statusLine = running
       ? `Status: running (${profileLabel}; ${syncNote}) @ ${observedAt}.`
+      : transitional
+      ? `Status: owned runtime transitional (${transitionalLabel}) @ ${observedAt}. Wait until running or stopped before relying on remote state.`
       : fresh && !owned.length
       ? `Status: none @ ${observedAt}.`
       : 'Status: unverified. Do not assume a runtime is active; start or verify before relying on remote state.';
@@ -1783,16 +1795,26 @@
   function colabWorkspaceEnabled() {
     return dir && !needsReconnect && $('opt-colab').checked;
   }
-  function markColabSynced() {
+  function markColabSynced(sessionName = '') {
     colabLastSyncAt = Date.now();
     colabDirtySinceSync = false;
+    colabSyncedFolder = dir?.name || '';
+    colabSyncedSession = String(sessionName || '');
   }
   function clearColabSyncState() {
     colabLastSyncAt = null;
     colabDirtySinceSync = false;
+    colabSyncedFolder = '';
+    colabSyncedSession = '';
   }
   function markColabLocalDirty() {
-    if (colabLastSyncAt != null) colabDirtySinceSync = true;
+    if (colabLastSyncAt != null && colabSyncedFolder === (dir?.name || '')) colabDirtySinceSync = true;
+  }
+  function isLikelyReadOnlyLocalExec(item) {
+    if (item?.kind !== 'cmd') return false;
+    const cmd = String(item.code || '').trim();
+    if (!cmd || /(?:>>?|\||;|&&|\|\||\r|\n|\$\(|`)/.test(cmd)) return false;
+    return /^(?:git\s+(?:status|log|diff|show|grep|branch|rev-parse|ls-files)\b|(?:ls|dir|pwd|whoami|echo|cat|type|head|tail|wc|rg|grep|findstr|which|where)\b|(?:npm|pnpm|yarn)\s+test\b|node\s+--test\b|(?:python3?\s+-m\s+)?pytest\b)/i.test(cmd);
   }
   function invalidateColabStatus() {
     colabStatusAt = null;
@@ -2663,7 +2685,7 @@
               folder: dir?.name || '',
               cwd: cwd || undefined
             }, { timeoutMs: COLAB_SYNC_TIMEOUT_MS });
-            markColabSynced();
+            markColabSynced(r?.session);
             res = { exitCode: 0, durationMs: r.ms || 0, cwd: '/content/work', stdout: r.stdout || `Synced ${Math.round((r.sizeBytes || 0) / 1024)} KB to /content/work.` };
           } else if (item.kind === 'colab_stop') {
             const r = await hostRequest('colabStop', { ownedAll: true, force: true, reason: 'model_request' }, { timeoutMs: 40_000 });
@@ -2683,6 +2705,9 @@
           }
         } catch (e) {
           res = summarizeColabFailure(item.kind, e);
+          if (res.guardStopped || e?.reply?.guardBlocked || e?.reply?.stalled || e?.reply?.timedOut) {
+            clearColabSyncState();
+          }
         } finally {
           endColabOp(opId);
           await refreshColabStatus({ silent: true });
@@ -2698,6 +2723,7 @@
           userApproved,
           timeoutMs: gset.execTimeoutSec * 1000
         });
+        if (!res.hostError && !isLikelyReadOnlyLocalExec(item)) markColabLocalDirty();
       }
       if (!res.hostError) hostInstalled = true;
       item.result = res;
@@ -3736,11 +3762,25 @@
       }
 
       const draftCandidate = session.recoverErrors && colabWorkspaceEnabled() ? session.lastResumePrompt : '';
+      const lastSentCandidate = session.lastAutoSentPrompt || '';
       const st = await agentOnTab(tabId, 'status', {
         inventoryPaths: cachedInventoryPaths, sawGeneration: session.autoSawGenerating,
-        ...(draftCandidate ? { draftCandidate } : {})
+        ...(draftCandidate ? { draftCandidate } : {}),
+        ...(lastSentCandidate ? { lastSentCandidate } : {})
       });
       if (stale()) return;
+      if (!st.generating && st.draftNonEmpty && st.draftMatchesLastSent === true && lastSentCandidate) {
+        try {
+          const clr = await agentOnTab(tabId, 'clearDraft', { expected: lastSentCandidate });
+          if (stale()) return;
+          if (clr?.cleared) {
+            st.draftNonEmpty = false;
+            st.draftText = '';
+            st.draftMatchesLastSent = false;
+            diagLog.info('auto.stale_draft_cleared', { tabId });
+          }
+        } catch {}
+      }
       session.tabErrorRetries = 0;
       session.waitingForTabAccess = false;
       if (stale()) return;
@@ -4389,7 +4429,7 @@
                       r = await colabRun();
                     }
                     colabSyncFailed = false;
-                    markColabSynced();
+                    markColabSynced(r?.session);
                     res = colabSyncResult(r);
                   } else if (it.kind === 'colab_stop') {
                     const r = await hostRequest('colabStop', { ownedAll: true, force: true, reason: 'model_request' }, { timeoutMs: 40_000 });
@@ -4410,7 +4450,7 @@
                       setColabAction('colab_sync', null);
                       try {
                         const sy = await hostRequest('colabSync', { ...cs, folder: dir?.name || '', cwd }, { timeoutMs: COLAB_SYNC_TIMEOUT_MS });
-                        markColabSynced();
+                        markColabSynced(sy?.session);
                         results.push({ kind: 'colab_sync', lang: 'colab', code: 'COLAB_SYNC', target: 'colab', ...colabSyncResult(sy) });
                       } catch (se) {
                         colabSyncFailed = true;
@@ -4437,6 +4477,7 @@
                   cwd,
                   timeoutMs: gset.execTimeoutSec * 1000
                 });
+                if (!res.hostError && !isLikelyReadOnlyLocalExec(it)) markColabLocalDirty();
               }
               hostInstalled = true;
               it.result = res;
@@ -4463,6 +4504,7 @@
                 if (it.result.guardStopped || e?.reply?.guardBlocked || e?.reply?.stalled || e?.reply?.timedOut) {
                   colabGuardStopped = true;
                   colabSyncFailed = true;
+                  clearColabSyncState();
                 }
                 results.push({ kind: it.kind, lang: it.lang, code: it.code, target: 'colab', ...it.result });
                 continue;
@@ -4520,9 +4562,11 @@
                 commitCount: gitAutoState?.isAutoBranch ? (Number(gitAutoState.autoCommitCount) || 0) : 0,
                 isSectorRollover: Boolean(gset.autoRollover)
               });
-              const fillWrap = await agentOnTab(tabId, 'fill', { prompt: withColabGuidance(wrapUp), autoSend: true, rejectNonEmptyDraft: true });
+              const wrapPrompt = withColabGuidance(wrapUp);
+              const fillWrap = await agentOnTab(tabId, 'fill', { prompt: wrapPrompt, autoSend: true, rejectNonEmptyDraft: true });
               if (stale()) return;
               if (fillWrap?.ok && !fillWrap?.sendFailed && !fillWrap?.draftBlocked) {
+                session.lastAutoSentPrompt = wrapPrompt;
                 session.handledReplies.add(fingerprint);
                 void persistHandledReply(fingerprint);
                 session.state = 'awaiting_wrap_up';
@@ -4723,9 +4767,11 @@
             return;
           }
           if (session.rounds < MAX_AUTO_ROUNDS) {
-            const fillRes = await agentOnTab(tabId, 'fill', { prompt: withColabGuidance(EXEC_NUDGE_PROMPT), autoSend: true, rejectNonEmptyDraft: true, appendTaskMarker: false });
+            const nudgePrompt = withColabGuidance(EXEC_NUDGE_PROMPT);
+            const fillRes = await agentOnTab(tabId, 'fill', { prompt: nudgePrompt, autoSend: true, rejectNonEmptyDraft: true, appendTaskMarker: false });
             if (stale()) return;
             if (fillRes?.ok && !fillRes?.sendFailed && !fillRes?.draftBlocked) {
+              session.lastAutoSentPrompt = nudgePrompt;
               session.handledReplies.add(fingerprint);
               session.execNudgeCount += 1;
               session.rounds += 1;
@@ -4773,9 +4819,11 @@
                 commitCount: gitAutoState?.isAutoBranch ? (Number(gitAutoState.autoCommitCount) || 0) : 0,
                 isSectorRollover: Boolean(gset.autoRollover)
               });
-              const fillWrap = await agentOnTab(tabId, 'fill', { prompt: withColabGuidance(wrapUp), autoSend: true, rejectNonEmptyDraft: true });
+              const wrapPrompt = withColabGuidance(wrapUp);
+              const fillWrap = await agentOnTab(tabId, 'fill', { prompt: wrapPrompt, autoSend: true, rejectNonEmptyDraft: true });
               if (stale()) return;
               if (fillWrap?.ok && !fillWrap?.sendFailed && !fillWrap?.draftBlocked) {
+                session.lastAutoSentPrompt = wrapPrompt;
                 session.handledReplies.add(fingerprint);
                 session.state = 'awaiting_wrap_up';
                 session.phase = 'Waiting for wrap-up…';
@@ -4803,6 +4851,7 @@
             const fillRes = await agentOnTab(tabId, 'fill', { prompt: feedback, autoSend: true, rejectNonEmptyDraft: true, appendTaskMarker: false });
             if (stale()) return;
             if (fillRes?.ok && !fillRes?.sendFailed && !fillRes?.draftBlocked) {
+              session.lastAutoSentPrompt = feedback;
               session.handledReplies.add(fingerprint);
               void persistHandledReply(fingerprint);
               session.rounds += 1;
@@ -4987,10 +5036,12 @@
         });
         if (stale()) return;
         if (busy) { scheduleAutoPoll(session, runId); return; }
-        const fillRes = await agentOnTab(tabId, 'fill', { prompt: withColabGuidance(wrapUp), autoSend: true, rejectNonEmptyDraft: true });
+        const wrapPrompt = withColabGuidance(wrapUp);
+        const fillRes = await agentOnTab(tabId, 'fill', { prompt: wrapPrompt, autoSend: true, rejectNonEmptyDraft: true });
         if (stale()) return;
         if (fillRes?.draftBlocked) { stopSession(tabId, 'paused', 'Auto-serve paused: chat box has unsent draft text.', 'warn', { attention: 'paused' }); return; }
         if (fillRes?.sendFailed || !fillRes?.ok) { pauseAfterAutoFill(tabId, fillRes, 'Auto-serve paused: ' + (fillRes?.error || 'could not submit wrap-up prompt.')); return; }
+        session.lastAutoSentPrompt = wrapPrompt;
         session.handledReplies.add(fingerprint);
         session.state = 'awaiting_wrap_up';
         session.phase = 'Waiting for wrap-up…';
@@ -5008,6 +5059,7 @@
       if (fillRes?.sendFailed || !fillRes?.ok) { pauseAfterAutoFill(tabId, fillRes, 'Auto-serve paused: ' + (fillRes?.error || 'could not submit requested items.')); return; }
       if (busy) { scheduleAutoPoll(session, runId); return; }
 
+      session.lastAutoSentPrompt = prompt;
       session.handledReplies.add(fingerprint);
       void persistHandledReply(fingerprint);
       session.seenRequestKeys.add(reqKey);

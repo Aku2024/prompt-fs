@@ -9,3 +9,6 @@ test-results/
 # Locally generated Native Messaging host files (created by scripts/install-host.bat)
 scripts/com.prompt_fs.host.json
 scripts/prompt-fs-host.bat
+# Local exported paste / pxpipe scratch directories
+gemini-paste/
+gemini-pxpipe/

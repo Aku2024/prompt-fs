@@ -887,6 +887,13 @@ test('agent deduplicates the raw refill payload and compares the complete recove
   box.value = '';
   assert.equal((await fill(latest)).ok, true);
   assert.equal(box.value, latest);
+  // Stale already-sent draft matching lastSentCandidate is detected and cleared only on exact match.
+  assert.equal((await a.send({ type: 'status', lastSentCandidate: latest + ' edited' })).draftMatchesLastSent, false);
+  assert.equal((await a.send({ type: 'clearDraft', expected: latest + ' edited' })).cleared, false);
+  assert.equal(box.value, latest);
+  assert.equal((await a.send({ type: 'status', lastSentCandidate: latest })).draftMatchesLastSent, true);
+  assert.equal((await a.send({ type: 'clearDraft', expected: latest })).cleared, true);
+  assert.equal(box.value, '');
 });
 
 test('agent sub-harness: status handles prose-only replies, newest user turns, and readTokenUsage excludes chat replies', async () => {
@@ -1130,6 +1137,22 @@ test('outgoing Colab guidance uses fresh complete status, tracks sync dirty stat
   assert.equal(fills.length, 1);
   assert.match(fills[0].prompt, /\n\nCOLAB: running \(t4; local edits since last sync — run COLAB_SYNC before remote repo jobs\)\.$/);
   assert.doesNotMatch(fills[0].prompt, /Auto-start profiles:/);
+
+  // Syncing resets dirty state; a different owned session does not inherit sync state; transitional owned state is explicit
+  await h.click('colab-sync');
+  assert.match(await copy(), /Status: running \(t4; \/content\/work synced\)/);
+  sessions = [{ owned: true, name: 'pfs-other', profile: 't4', status: 'running', startedAt: new Date(now).toISOString() }];
+  poll(); await h.settle();
+  const switched = await copy();
+  assert.match(switched, /Status: running \(t4; not synced yet/);
+  assert.doesNotMatch(switched, /pfs-other/);
+  sessions = [{ owned: true, name: 'pfs-other', profile: 't4', status: 'starting' }];
+  poll(); await h.settle();
+  const transitionalOut = await copy();
+  assert.match(transitionalOut, /Status: owned runtime transitional \(starting\)/);
+  assert.doesNotMatch(transitionalOut, /pfs-other/);
+  sessions = [{ owned: true, name: 'pfs-private', profile: 't4', status: 'running', startedAt: new Date(now).toISOString() }];
+  poll(); await h.settle();
 
   const statusCalls = () => calls.filter(c => c.action === 'colabStatus').length;
   const before = statusCalls();
