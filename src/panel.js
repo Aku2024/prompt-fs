@@ -19,8 +19,9 @@
   let colabOpSeq = 0;
   const colabActiveOps = new Map(); // opId -> { action, progress }
   let colabStatusAt = null, colabStatusRevision = 0, colabOperations = 0;
+  let colabLastSyncAt = null, colabDirtySinceSync = false;
   const COLAB_POLL_MS = 30_000, COLAB_STATUS_MAX_AGE_MS = 45_000;
-  const COLAB_GUIDANCE_HEADER = 'COLAB SANDBOX (prompt-fs):';
+  const COLAB_GUIDANCE_HEADER = 'COLAB:';
   let lastDiagHostEntries = [];
   const hostPending = new Map();
   const sessions = new Map();
@@ -1265,6 +1266,7 @@
         folder: dir?.name || '',
         cwd: $('exec-root').value.trim() || undefined
       }, { timeoutMs: colabStartTimeoutMs(), onEvent: ev => updateColabOpProgress(opId, ev) });
+      if (!res?.reused) clearColabSyncState();
       say(res.reused ? `Reusing Colab session ${res.session}.` : `Started Colab session ${res.session} (${res.profile}).`, 'ok');
     } catch (e) {
       say(`Colab start failed: ${e.message}`, 'error');
@@ -1281,6 +1283,7 @@
         folder: dir?.name || '',
         cwd: $('exec-root').value.trim() || undefined
       }, { timeoutMs: COLAB_SYNC_TIMEOUT_MS });
+      markColabSynced();
       say(`Synced repo to ${res.session} (${Math.round((res.sizeBytes || 0) / 1024)} KB).`, 'ok');
     } catch (e) {
       say(`Colab sync failed: ${e.message}`, 'error');
@@ -1293,6 +1296,7 @@
     const opId = beginColabOp('colab_stop');
     try {
       const res = await hostRequest('colabStop', { ownedAll: true, force: true, reason: 'manual_stop' }, { timeoutMs: 40_000 });
+      clearColabSyncState();
       say(res.stopped?.length ? `Stopped Colab session(s): ${res.stopped.join(', ')}.` : 'No owned Colab sessions running.', 'ok');
     } catch (e) {
       say(`Colab stop failed: ${e.message}`, 'error');
@@ -1306,6 +1310,7 @@
     const opId = beginColabOp('colab_stop');
     try {
       await hostRequest('colabStop', { all: true, force: true, reason: 'manual_stop_all' }, { timeoutMs: 40_000 });
+      clearColabSyncState();
       say('Stopped all active Colab sessions.', 'ok');
     } catch (e) {
       say(`Colab stop-all failed: ${e.message}`, 'error');
@@ -1409,7 +1414,7 @@
       ragEnabled: $('opt-rag').checked,
       dirtyFiles
     });
-    const prompt = withColabGuidance(rawPrompt);
+    const prompt = withColabGuidance(rawPrompt, [], { full: true });
     if (bytes(prompt) > LIMIT) throw Error('Context including formatting exceeds 2 MB. Select fewer files.');
     return { chosen, rawPrompt, prompt };
   }
@@ -1622,7 +1627,7 @@
         pageCount: exported.pages?.length || 0,
         factsheetDropped: exported.stats?.factsheetDropped || 0
       });
-      const payload = fillPayload(rawPrompt);
+      const payload = fillPayload(rawPrompt, withColabGuidance(rawPrompt, [], { full: true }));
       if (bytes(payload.prompt) > LIMIT) throw Error('Context header exceeds 2 MB. Select fewer files or disable folder tree.');
       const pages = exported.pages || [];
       const MAX_IPC_CHUNK_BYTES = 8 * 1024 * 1024;
@@ -1723,18 +1728,16 @@
       startBudgetMs: gset.colabBudgetMin * 60_000
     };
   }
-  function withColabGuidance(prompt, results = []) {
+  function withColabGuidance(prompt, results = [], { full = false } = {}) {
     if (!colabWorkspaceEnabled()) return prompt;
     const statusAge = colabStatusAt == null ? Infinity : Date.now() - colabStatusAt;
     const fresh = statusAge >= 0 && statusAge <= COLAB_STATUS_MAX_AGE_MS;
     const owned = fresh ? colabState.sessions.filter(s => s.owned === true) : [];
-    const running = owned.some(s => /^(running|active|ready)$/i.test(s.status || '') && (s.startedAt || s.lastExecAt));
+    const activeOwned = owned.find(s => /^(running|active|ready)$/i.test(s.status || '') && (s.startedAt || s.lastExecAt));
+    const running = Boolean(activeOwned);
     const observedAt = fresh ? new Date(colabStatusAt).toISOString() : '';
-    const status = running
-      ? `At ${observedAt}, the extension last observed a running owned runtime available through Colab routing. Verify the current workspace on the chosen runtime before relying on its files.`
-      : fresh && !owned.length
-      ? `At ${observedAt}, the extension found no owned runtime.`
-      : 'Runtime status is unverified. Ask the operator to check the extension’s Colab bar or use its Start control if a runtime is needed.';
+    const profileRaw = String(activeOwned?.profile || '').toLowerCase();
+    const profileLabel = COLAB_PROFILE_LIST.includes(profileRaw) ? profileRaw : 'runtime';
     const max = COLAB_PROFILE_LIST.includes($('colab-max-profile').value) ? $('colab-max-profile').value : 't4';
     const allowedProfiles = COLAB_PROFILE_LIST.slice(0, COLAB_PROFILE_LIST.indexOf(max) + 1);
     const failures = results.filter(item => {
@@ -1745,24 +1748,56 @@
     const fallback = gset.colabFallbackProfile;
     const suggestFallback = failedStart && allowedProfiles.includes(fallback) &&
       COLAB_PROFILE_LIST.indexOf(fallback) < COLAB_PROFILE_LIST.indexOf(failedStart.code);
+    const syncNote = colabLastSyncAt == null
+      ? 'not synced yet — run COLAB_SYNC before remote repo jobs'
+      : colabDirtySinceSync
+      ? 'local edits since last sync — run COLAB_SYNC before remote repo jobs'
+      : '/content/work synced';
+    const includeFull = full || failures.length > 0;
+    if (!includeFull) {
+      const line = running
+        ? `${COLAB_GUIDANCE_HEADER} running (${profileLabel}; ${syncNote}).`
+        : fresh && !owned.length
+        ? `${COLAB_GUIDANCE_HEADER} none (max ${max}). Keep quick checks local; for GPU/heavy compute use COLAB_START: <profile>, COLAB_SYNC, then RUN_CMD@colab:/RUN_CODE@colab: python.`
+        : `${COLAB_GUIDANCE_HEADER} status unverified (max ${max}). Do not assume a runtime is active; start/check before remote runs.`;
+      return `${prompt}\n\n${line}`;
+    }
+    const statusLine = running
+      ? `Status: running (${profileLabel}; ${syncNote}) @ ${observedAt}.`
+      : fresh && !owned.length
+      ? `Status: none @ ${observedAt}.`
+      : 'Status: unverified. Do not assume a runtime is active; start or verify before relying on remote state.';
     return [
-      prompt, '', COLAB_GUIDANCE_HEADER, status,
-      `If a runtime is needed, request \`COLAB_START: <profile>\` on its own line (auto-start profiles: ${allowedProfiles.join(', ')}; higher profiles require manual approval).`,
-      'If you request a start, wait for its success result. For a benchmark that uses local files, request `COLAB_SYNC` on its own line unless the current linked Git workspace is already confirmed synced to /content/work on the chosen runtime. Wait for a successful sync result for that workspace and runtime before requesting the benchmark in a later reply.',
-      'To run remotely, use `RUN_CMD@colab: <command>` on its own line, or a fenced block with `RUN_CODE@colab: python` as the first line inside the fence, followed by the script.',
-      'Manual requests use Allow commands and Run in the panel. Automatic requests require Auto-serve and Auto-run guarded. Runtime and compute limits still apply.',
-      ...(failures.length ? ['Resolve the reported operation error before retrying. A failed or skipped step does not establish a benchmark result.'] : []),
+      prompt,
+      '',
+      COLAB_GUIDANCE_HEADER,
+      statusLine,
+      `Auto-start profiles: ${allowedProfiles.join(', ')} (higher profiles need manual approval). Keep quick edits, grep, git, and fast tests local; use Colab for GPU, heavy compute, or large deps.`,
+      'Order: `COLAB_START: <profile>` (wait for success), then `COLAB_SYNC` to update `/content/work` when local files changed or not yet synced (wait for success), then `RUN_CMD@colab: <cmd>` or a fenced block with `RUN_CODE@colab: python` on the first line inside the fence.',
+      ...(failures.length ? ['Resolve the reported error before retrying. A failed or skipped step does not prove a result.'] : []),
       ...(failedStart ? [suggestFallback
-        ? `If capacity was the problem and ${fallback} meets the task, request \`COLAB_START: ${fallback}\` in a new reply.`
-        : 'If capacity was the problem, use a lower permitted profile that meets the task or ask the operator to confirm availability.'] : [])
+        ? `If capacity was the problem and ${fallback} fits the task, request \`COLAB_START: ${fallback}\` in a new reply.`
+        : 'If capacity was the problem, try a lower permitted profile or ask the operator to confirm availability.'] : [])
     ].join('\n');
   }
   function colabWorkspaceEnabled() {
     return dir && !needsReconnect && $('opt-colab').checked;
   }
+  function markColabSynced() {
+    colabLastSyncAt = Date.now();
+    colabDirtySinceSync = false;
+  }
+  function clearColabSyncState() {
+    colabLastSyncAt = null;
+    colabDirtySinceSync = false;
+  }
+  function markColabLocalDirty() {
+    if (colabLastSyncAt != null) colabDirtySinceSync = true;
+  }
   function invalidateColabStatus() {
     colabStatusAt = null;
     colabStatusRevision++;
+    clearColabSyncState();
   }
   function failedColabResult(summary) {
     return { hostError: true, exitCode: 'unavailable', durationMs: 0, stdout: '', stderr: summary };
@@ -1963,6 +1998,7 @@
     const checkedFolder = colabWorkspaceEnabled() ? dir : null;
     if (typeof chrome?.runtime?.connectNative !== 'function' || hostInstalled === false) {
       colabStatusAt = null;
+      clearColabSyncState();
       colabState = { installed: false, signedIn: false, sessions: [] };
       renderColabBar();
       return null;
@@ -1972,7 +2008,10 @@
       hostInstalled = true;
       if (revision !== colabStatusRevision) return res;
       const validSessions = Array.isArray(res.sessions) && res.sessions.every(runtime => typeof runtime?.owned === 'boolean');
-      if (validSessions) colabState = res;
+      if (validSessions) {
+        colabState = res;
+        if (!res.sessions.some(s => s.owned === true)) clearColabSyncState();
+      }
       colabStatusAt = checkedFolder && checkedFolder === dir && colabWorkspaceEnabled() &&
         !colabOperations && res.ok === true && !res.error && res.installed === true && res.signedIn === true &&
         validSessions && res.usage?.active === res.sessions.length
@@ -2002,7 +2041,7 @@
     const hasOwned = (colabState?.sessions || []).some(s => s.owned);
     if (!hasOwned || typeof chrome?.runtime?.connectNative !== 'function' || hostInstalled === false) return;
     hostRequest('colabStop', { ownedAll: true, reason }, { timeoutMs: 30_000, silent: true })
-      .then(() => refreshColabStatus({ silent: true }))
+      .then(() => { clearColabSyncState(); return refreshColabStatus({ silent: true }); })
       .catch(() => {});
   }
 
@@ -2112,6 +2151,7 @@
     let commitSha = '';
     let commitWarning = '';
     if (applied.length > 0) {
+      markColabLocalDirty();
       session.autoApplyFailures = 0;
       await saveSession();
       const summary = applied.slice(0, 4).join(', ') + (applied.length > 4 ? ` +${applied.length - 4}` : '');
@@ -2615,6 +2655,7 @@
               folder: dir?.name || '',
               cwd: cwd || undefined
             }, { timeoutMs: colabStartTimeoutMs(), onEvent: ev => updateColabOpProgress(opId, ev) });
+            if (!r?.reused) clearColabSyncState();
             res = { exitCode: 0, durationMs: r.ms || 0, cwd: '/content/work', stdout: formatColabStartResult(r, item.code) };
           } else if (item.kind === 'colab_sync') {
             const r = await hostRequest('colabSync', {
@@ -2622,9 +2663,11 @@
               folder: dir?.name || '',
               cwd: cwd || undefined
             }, { timeoutMs: COLAB_SYNC_TIMEOUT_MS });
+            markColabSynced();
             res = { exitCode: 0, durationMs: r.ms || 0, cwd: '/content/work', stdout: r.stdout || `Synced ${Math.round((r.sizeBytes || 0) / 1024)} KB to /content/work.` };
           } else if (item.kind === 'colab_stop') {
             const r = await hostRequest('colabStop', { ownedAll: true, force: true, reason: 'model_request' }, { timeoutMs: 40_000 });
+            clearColabSyncState();
             res = { exitCode: 0, durationMs: 0, cwd: '/content/work', stdout: r.stopped?.length ? `Stopped ${r.stopped.length} owned Colab runtime(s).` : 'No owned runtimes running.' };
           } else {
             res = await hostRequest('colabExec', {
@@ -3005,6 +3048,7 @@
     }
     batch.state = 'applied';
     for (const f of files) { if (f.content === null) baseline.delete(pathKey(f.path)); else baseline.set(pathKey(f.path), f.content); }
+    markColabLocalDirty();
     const stored = await saveSession(); clearReview();
     diagLog.info('files.apply', { folder: batch.folder, count: files.length, stored });
     if (!stored) { say(`Applied ${files.length} file${files.length === 1 ? '' : 's'} to ${batch.folder}.` + unsaved, 'warn'); return; }
@@ -3049,6 +3093,7 @@
         if (dir === batch.directory) { if (f.before === null) baseline.delete(pathKey(f.path)); else baseline.set(pathKey(f.path), f.before); }
       } catch (e) { failures.push(f.path + ': ' + e.message); }
     }
+    if (dir === batch.directory && files.some(f => f.restored)) markColabLocalDirty();
     batch.state = failures.length ? 'recovery' : 'undone'; await saveSession(); clearReview();
     say(failures.length ? 'Undo incomplete in ' + batch.folder + ':\n' + failures.join('\n') + '\nAll recovery snapshots retained. Download backups.' : 'Original file contents restored in ' + batch.folder + '. New files removed; empty directories may remain. Recovery history retained.');
   });
@@ -3211,6 +3256,7 @@
     let error = null;
     try {
       await hostRequest('colabStop', { ownedAll: true, force: true, reason }, { timeoutMs: 40_000 });
+      clearColabSyncState();
       hostInstalled = true;
     } catch (e) {
       error = e;
@@ -3498,7 +3544,7 @@
     if (preferredModel && targetHost === 'aistudio.google.com') {
       try { await agentOnTab(tab.id, 'switchModel', { candidates: [preferredModel], triedModels: [] }, tab, { rpcTimeoutMs: 6000 }); } catch {}
     }
-    const outbound = withColabGuidance(promptText);
+    const outbound = withColabGuidance(promptText, [], { full: true });
     const fillRes = await agentOnTab(tab.id, 'fill', { prompt: outbound, autoSend: true, rejectNonEmptyDraft: false, appendTaskMarker: false }, tab, { rpcTimeoutMs: 15_000 });
     if (!fillRes?.ok || fillRes?.sendFailed) {
       throw Error(fillRes?.error || 'Could not submit continuation prompt in the fresh chat tab.');
@@ -4307,6 +4353,7 @@
                     return false;
                   }
                   colabStartFailed = false;
+                  if (!sr?.reused) clearColabSyncState();
                   results.push({
                     kind: 'colab_start',
                     lang: 'colab',
@@ -4325,6 +4372,7 @@
                     setColabAction('colab_start', null);
                     const r = await hostRequest('colabStart', { profile: it.code, progress: true, ...cs, folder: dir?.name || '', cwd }, { timeoutMs: colabStartTimeoutMs(), onEvent: onColabProgress });
                     colabStartFailed = false;
+                    if (!r?.reused) clearColabSyncState();
                     res = { exitCode: 0, durationMs: r.ms || 0, cwd: '/content/work', stdout: formatColabStartResult(r, it.code) };
                   } else if (it.kind === 'colab_sync') {
                     let r;
@@ -4341,9 +4389,11 @@
                       r = await colabRun();
                     }
                     colabSyncFailed = false;
+                    markColabSynced();
                     res = colabSyncResult(r);
                   } else if (it.kind === 'colab_stop') {
                     const r = await hostRequest('colabStop', { ownedAll: true, force: true, reason: 'model_request' }, { timeoutMs: 40_000 });
+                    clearColabSyncState();
                     res = { exitCode: 0, durationMs: 0, cwd: '/content/work', stdout: r.stopped?.length ? `Stopped ${r.stopped.length} owned Colab runtime(s).` : 'No owned runtimes running.' };
                   } else {
                     try {
@@ -4360,6 +4410,7 @@
                       setColabAction('colab_sync', null);
                       try {
                         const sy = await hostRequest('colabSync', { ...cs, folder: dir?.name || '', cwd }, { timeoutMs: COLAB_SYNC_TIMEOUT_MS });
+                        markColabSynced();
                         results.push({ kind: 'colab_sync', lang: 'colab', code: 'COLAB_SYNC', target: 'colab', ...colabSyncResult(sy) });
                       } catch (se) {
                         colabSyncFailed = true;
@@ -5216,13 +5267,13 @@
   action('copy-handoff', async () => {
     const text = $('handoff-prompt').value;
     if (!text.trim()) throw Error('Nothing to copy.');
-    await navigator.clipboard.writeText(withColabGuidance(text));
+    await navigator.clipboard.writeText(withColabGuidance(text, [], { full: true }));
     say('Copied continuation prompt.', 'ok');
   });
   action('fill-handoff', async () => {
     const text = $('handoff-prompt').value;
     if (!text.trim()) throw Error('Nothing to fill.');
-    await agent('fill', { ...fillPayload(text), appendTaskMarker: false });
+    await agent('fill', { ...fillPayload(text, withColabGuidance(text, [], { full: true })), appendTaskMarker: false });
     say('Filled continuation prompt into the current chat draft.', 'ok');
   });
   action('launch-fresh-chat', async () => {
@@ -5261,7 +5312,7 @@
     const targetTab = await chatTab();
     if (!targetTab?.id) throw Error('Open a supported AI chat tab first.');
     await ensureAgent(targetTab);
-    const outbound = withColabGuidance(text);
+    const outbound = withColabGuidance(text, [], { full: true });
     const fillRes = await agentOnTab(targetTab.id, 'fill', { prompt: outbound, autoSend: true, rejectNonEmptyDraft: false, appendTaskMarker: false }, targetTab, { rpcTimeoutMs: 15_000 });
     if (!fillRes?.ok || fillRes?.sendFailed) {
       throw Error(fillRes?.error || 'Could not submit continuation prompt in the current chat tab.');

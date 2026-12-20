@@ -1075,9 +1075,9 @@ function mockOwnedColab(h, { visibleSessions = sessions => sessions, stopErrors 
   return calls;
 }
 
-const colabGuidance = /COLAB SANDBOX \(prompt-fs\):/g;
+const colabGuidance = /^COLAB:/gm;
 
-test('outgoing Colab guidance uses fresh complete status and never includes host account details', async () => {
+test('outgoing Colab guidance uses fresh complete status, tracks sync dirty state, and never includes host account details', async () => {
   const h = harness();
   await h.link(new Directory('project', { 'a.js': 'const quoted = `value`;\n' }));
   h.get('files').querySelectorAll('input')[0].checked = true;
@@ -1091,30 +1091,58 @@ test('outgoing Colab guidance uses fresh complete status and never includes host
   }];
   let probe = {};
   const calls = mockOwnedColab(h, {
-    replies: { colabStatus: () => ({ installed: true, signedIn: true, sessions, usage: { active: sessions.length, balance: 987.65 }, ...probe }) }
+    replies: {
+      colabStatus: () => ({ installed: true, signedIn: true, sessions, usage: { active: sessions.length, balance: 987.65 }, ...probe }),
+      colabSync: () => ({ session: 'pfs-private', sizeBytes: 2048 })
+    }
   });
   const copy = async () => { await h.click('copy'); return h.clipboards.at(-1); };
   let output = await copy();
-  assert.match(output, /last observed a running owned runtime/);
+  assert.match(output, /Status: running \(t4; not synced yet — run COLAB_SYNC before remote repo jobs\) @ 2026-12-19T20:00:00\.000Z\./);
   assert.match(output, /FILE: a\.js\nconst quoted = `value`;/);
-  assert.match(output, /Wait for a successful sync result/);
+  assert.match(output, /COLAB_SYNC.*\/content\/work/);
   assert.match(output, /first line inside the fence/);
-  assert.match(output, /auto-start profiles: cpu, cpu-highmem, t4/);
-  assert.doesNotMatch(output, /pfs-private|private\.invalid|987\.65|Colab sandbox available/);
+  assert.match(output, /Auto-start profiles: cpu, cpu-highmem, t4/);
+  assert.doesNotMatch(output, /pfs-private|private\.invalid|987\.65|Colab sandbox available|Colab available \(auto-start/);
   assert.doesNotMatch(output, /^\s*(?:COLAB_START:|COLAB_SYNC\s*$|RUN_(?:CMD|CODE)@colab:)/m);
   assert.equal(output.match(colabGuidance).length, 1);
+
+  // Syncing marks /content/work synced; editing local files marks dirty since sync; stopping clears sync state
+  await h.click('colab-sync');
+  output = await copy();
+  assert.match(output, /Status: running \(t4; \/content\/work synced\)/);
+  h.get('response').value = '```js\nFILE: a.js\nconst quoted = `updated`;\n```';
+  await h.click('preview');
+  await h.click('apply');
+  output = await copy();
+  assert.match(output, /Status: running \(t4; local edits since last sync — run COLAB_SYNC before remote repo jobs\)/);
+
+  // Compact 1-line steady-state guidance on follow-up turns (no full Auto-start block)
+  const fills = [];
+  h.context.chrome.tabs.sendMessage = async (id, msg) => {
+    if (msg.type === 'ping') return { ok: true };
+    if (msg.type === 'latest') return { replyId: 1, files: [], requests: ['a.js'], execRequests: [] };
+    if (msg.type === 'fill') { fills.push(msg); return { ok: true }; }
+    throw Error('Unexpected message: ' + msg.type);
+  };
+  await h.click('latest');
+  await h.click('send-requests');
+  assert.equal(fills.length, 1);
+  assert.match(fills[0].prompt, /\n\nCOLAB: running \(t4; local edits since last sync — run COLAB_SYNC before remote repo jobs\)\.$/);
+  assert.doesNotMatch(fills[0].prompt, /Auto-start profiles:/);
+
   const statusCalls = () => calls.filter(c => c.action === 'colabStatus').length;
   const before = statusCalls();
   now += 46_000;
-  assert.match(await copy(), /Runtime status is unverified/);
+  assert.match(await copy(), /Status: unverified/);
   assert.equal(statusCalls(), before, 'copy should use the polling cache without a host request');
   sessions = [{ owned: false, name: 'private-foreign' }];
   poll(); await h.settle();
-  assert.match(await copy(), /found no owned runtime/);
+  assert.match(await copy(), /Status: none @/);
   for (const invalid of [{ sessions: undefined }, { sessions: {} }, { usage: { active: 2 } }, { signedIn: false }, { ok: false, error: 'probe failed' }]) {
     probe = invalid;
     poll(); await h.settle();
-    assert.match(await copy(), /Runtime status is unverified/);
+    assert.match(await copy(), /Status: unverified/);
   }
   h.get('opt-colab').checked = false;
   assert.doesNotMatch(await copy(), colabGuidance);
@@ -1143,21 +1171,21 @@ test('relink invalidates Colab guidance until a probe for the new workspace succ
     await h.click('copy');
     return h.clipboards.at(-1);
   };
-  assert.match(await copy(), /last observed a running owned runtime/);
+  assert.match(await copy(), /Status: running \(runtime; not synced yet/);
   defer = true;
   poll();
   h.pickers.push(new Directory('second', { 'b.js': 'b()\n' }));
   await h.click('relink');
   assert.equal(pending.length, 2);
-  assert.match(await copy(), /Runtime status is unverified/);
+  assert.match(await copy(), /Status: unverified/);
   pending[0](snapshot);
   await h.settle();
-  assert.match(await copy(), /Runtime status is unverified/);
+  assert.match(await copy(), /Status: unverified/);
   pending[1](snapshot);
   await h.settle();
   const fresh = await copy();
-  assert.match(fresh, /last observed a running owned runtime available through Colab routing/);
-  assert.match(fresh, /sync result for that workspace and runtime/);
+  assert.match(fresh, /Status: running \(runtime; not synced yet/);
+  assert.match(fresh, /COLAB_SYNC.*\/content\/work/);
   assert.match(fresh, /FILE: b\.js/);
 });
 
@@ -1194,10 +1222,10 @@ test('Colab host rejection reaches manual mixed output and preserves sync orderi
   assert.equal(fills.length, 1);
   assert.equal(fills[0].autoSend, false);
   assert.match(fills[0].prompt, /FILE: a\.js/);
-  assert.match(fills[0].prompt, /failed or skipped step does not establish a benchmark result/);
-  assert.match(fills[0].prompt, /in a later reply/);
+  assert.match(fills[0].prompt, /A failed or skipped step does not prove a result/);
+  assert.match(fills[0].prompt, /Order: `COLAB_START:/);
   assert.doesNotMatch(fills[0].prompt, /pfs-private|private\.invalid|person@example\.com|C:\\Users|\/home\/private/);
-  assert.equal(fills[0].prompt.slice(fills[0].rawPromptLength).startsWith('\n\nCOLAB SANDBOX'), true);
+  assert.equal(fills[0].prompt.slice(fills[0].rawPromptLength).startsWith('\n\nCOLAB:'), true);
   assert.equal(fills[0].prompt.match(colabGuidance).length, 1);
   assert.equal(calls.some(c => c.action === 'colabExec'), false);
 });
@@ -1229,8 +1257,8 @@ test('Auto-recover retries the exact composed draft after Colab status expires',
     await h.context.promptFs.autoStep();
   };
   await recover();
-  assert.match(fills[0].prompt, /^continue where you left off\n\nCOLAB SANDBOX/);
-  assert.match(fills[0].prompt, /last observed a running owned runtime/);
+  assert.match(fills[0].prompt, /^continue where you left off\n\nCOLAB: running \(/);
+  assert.doesNotMatch(fills[0].prompt, /Auto-start profiles:/);
   assert.equal(h.get('auto-recover').checked, false);
   now += 60_000;
   await recover();
@@ -1272,7 +1300,8 @@ test('guarded Colab start failure reports the host result and never fabricates d
   assert.doesNotMatch(fills[0].prompt, /\/home\/private|startup\.log/);
   assert.match(fills[0].prompt, /Skipped because the earlier COLAB_START in this batch failed/);
   assert.match(fills[0].prompt, /python benchmark\.py --label "two words"/);
-  assert.match(fills[0].prompt, /Wait for a successful sync result/);
+  assert.match(fills[0].prompt, /A failed or skipped step does not prove a result/);
+  assert.match(fills[0].prompt, /COLAB_SYNC.*\/content\/work/);
   assert.equal(fills[0].prompt.match(colabGuidance).length, 1);
   assert.equal(calls.filter(c => c.action === 'colabStart').length, 1);
   assert.equal(calls.some(c => c.action === 'colabSync' || c.action === 'colabExec'), false);
@@ -1688,7 +1717,8 @@ test('auto-serve triggers 1M-token wrap-up and generates fresh-chat handoff prom
 
   await h.click('copy-handoff');
   assert.ok(h.clipboards.at(-1).startsWith(handoff + '\n\n'));
-  assert.match(h.clipboards.at(-1), /found no owned runtime/);
+  assert.match(h.clipboards.at(-1), /Status: none @/);
+  assert.match(h.clipboards.at(-1), /Auto-start profiles:/);
 });
 
 test('auto-threshold initializes to 850 (850k) and respects custom threshold values', async () => {
@@ -2051,7 +2081,7 @@ test('pxpipe toggle sends PNG pages via local bridge and shows friendly error wh
   assert.match(sent[0].prompt, /VERBATIM IDENTIFIER INDEX/);
   assert.match(sent[0].prompt, /DO NOT write or run Python, PIL, OpenCV, or OCR scripts/i);
   assert.match(sent[0].prompt, /READ_FILE: path\/to\/file\.ext:start-end/);
-  assert.match(sent[0].prompt, /Runtime status is unverified/);
+  assert.match(sent[0].prompt, /Status: unverified/);
   assert.match(h.status(), /Attached 1 pxpipe PNG page.*72% saved/i);
 });
 
