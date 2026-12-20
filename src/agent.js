@@ -239,14 +239,33 @@
         : { ok: false, sendFailed: true, error: 'Submit did not start generation — check Run button.' };
     }
     const beforeDraft = readBoxText(target);
-    const ctrlHandled = sendCtrlEnter();
-    await new Promise(resolve => setTimeout(resolve, document?.hidden === true ? 250 : 30));
-    const afterDraft = readBoxText(target);
-    if (!afterDraft.trim() || afterDraft !== beforeDraft || isGenerating(document) ||
-      (document.querySelectorAll?.('ms-chat-turn')?.length || 0) > prevTurns ||
-      ctrlHandled) {
-      return { ok: true, sent: true };
-    }
+    sendCtrlEnter();
+    const startedCtrl = () => isGenerating(document) || !readBoxText(target).trim() ||
+      readBoxText(target) !== beforeDraft ||
+      (document.querySelectorAll?.('ms-chat-turn')?.length || 0) > prevTurns;
+    if (startedCtrl()) return { ok: true, sent: true };
+    const maxCtrlWaitMs = document?.hidden === true ? 5000 : 1200;
+    const ctrlVerified = typeof MutationObserver === 'function'
+      ? await new Promise(resolve => {
+          const start = Date.now();
+          let done = false;
+          const finish = ok => {
+            if (done) return;
+            done = true;
+            clearInterval(iv);
+            try { observer.disconnect(); } catch {}
+            resolve(ok);
+          };
+          const check = () => {
+            if (startedCtrl()) return finish(true);
+            if (Date.now() - start >= maxCtrlWaitMs) finish(false);
+          };
+          const observer = new MutationObserver(check);
+          try { observer.observe(document.body || document.documentElement, { subtree: true, childList: true, attributes: true }); } catch {}
+          const iv = setInterval(check, 120);
+        })
+      : (await new Promise(resolve => setTimeout(resolve, maxCtrlWaitMs)), startedCtrl());
+    if (ctrlVerified) return { ok: true, sent: true };
     return { ok: false, sendFailed: true, error: 'Could not find an enabled Send/Run button or submit the chat box.' };
   }
 
@@ -627,6 +646,184 @@
     return { ok: false, reason: 'No untried non-paid fallback model found in model picker.', previousModel: current };
   }
 
+  let cachedAccountRaw = null;
+  let cachedAccountKey = '';
+  let accountHashInFlight = null;
+
+  function detectAccountRaw() {
+    if (!/aistudio\.google\.com$/i.test(location?.hostname || '')) return '';
+    const selectors = [
+      'button[aria-label*="Google Account" i]',
+      'a[aria-label*="Google Account" i]',
+      '[data-testid*="account" i][aria-label]',
+      'ms-account-menu button[aria-label]',
+      '.account-button[aria-label]',
+      'button.user-profile-button[aria-label]',
+      'nav button[aria-label*="@"]',
+      'aside button[aria-label*="@"]',
+      'header button[aria-label*="@"]'
+    ];
+    const checkScopes = scopes => {
+      for (const sel of selectors) {
+        for (const sc of scopes) {
+          let nodes = [];
+          try { nodes = [...(sc.querySelectorAll?.(sel) || [])]; } catch {}
+          for (const el of nodes) {
+            if (el.closest?.('pre, code, ms-chat-turn, [data-message-author-role]')) continue;
+            const label = String(el.getAttribute?.('aria-label') || '').trim();
+            if (!label) continue;
+            const emailMatch = label.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+            if (emailMatch) return emailMatch[0].toLowerCase();
+            if (/google account/i.test(label) && label.length > 14) return label.toLowerCase().slice(0, 120);
+          }
+        }
+      }
+      return '';
+    };
+    const lightHit = checkScopes([document]);
+    if (lightHit) return lightHit;
+    if (typeof collectScopes === 'function') {
+      const all = collectScopes(document).filter(s => s !== document);
+      if (all.length) return checkScopes(all);
+    }
+    return '';
+  }
+
+  async function hashAccountLabel(raw) {
+    const text = String(raw || '').trim().toLowerCase();
+    if (!text) return '';
+    try {
+      const subtle = globalThis.crypto?.subtle;
+      if (subtle && typeof TextEncoder === 'function') {
+        const digest = await subtle.digest('SHA-256', new TextEncoder().encode(text));
+        const bytesArr = new Uint8Array(digest);
+        let hex = '';
+        for (let i = 0; i < 4 && i < bytesArr.length; i++) hex += bytesArr[i].toString(16).padStart(2, '0');
+        return hex;
+      }
+    } catch {}
+    return '';
+  }
+
+  function refreshAccountKeyAsync() {
+    const raw = detectAccountRaw();
+    if (!raw) {
+      cachedAccountRaw = '';
+      cachedAccountKey = '';
+      return Promise.resolve('');
+    }
+    if (raw === cachedAccountRaw && cachedAccountKey) return Promise.resolve(cachedAccountKey);
+    if (accountHashInFlight && raw === cachedAccountRaw) return accountHashInFlight;
+    cachedAccountRaw = raw;
+    cachedAccountKey = '';
+    const p = hashAccountLabel(raw).then(hex => {
+      if (cachedAccountRaw === raw) cachedAccountKey = hex || '';
+      if (accountHashInFlight === p) accountHashInFlight = null;
+      return cachedAccountKey;
+    }).catch(() => {
+      if (accountHashInFlight === p) accountHashInFlight = null;
+      return '';
+    });
+    accountHashInFlight = p;
+    return p;
+  }
+
+  function detectUsageMeta(scope = null) {
+    // Keep status() synchronous: trigger background SHA-256 hash refresh and read cached 8-hex key.
+    const rawAcc = detectAccountRaw();
+    if (rawAcc !== cachedAccountRaw) {
+      void refreshAccountKeyAsync();
+    }
+    const accountKey = (rawAcc && rawAcc === cachedAccountRaw && cachedAccountKey) ? cachedAccountKey : '';
+    const accountSource = accountKey ? 'dom_hash' : 'none';
+    const pathName = String(location?.pathname || '');
+    const search = String(location?.search || '');
+    const promptMatch = pathName.match(/\/prompts\/([A-Za-z0-9_-]+)/);
+    const promptId = promptMatch ? promptMatch[1].slice(0, 80) : '';
+    const slotMatch = pathName.match(/\/u\/(\d+)\//) || search.match(/[?&]authuser=(\d+)/);
+    const urlSlot = slotMatch ? Number(slotMatch[1]) : null;
+    let turnSeqInChat = null;
+    try {
+      // Check selectors in priority order so parent + child matches are never double-counted.
+      const userTurnSelectors = [
+        'ms-chat-turn[data-turn-role="User"]',
+        '[data-message-author-role="user"]',
+        'ms-chat-turn .user-prompt-container'
+      ];
+      for (const sel of userTurnSelectors) {
+        const count = document.querySelectorAll?.(sel)?.length || 0;
+        if (count > 0) { turnSeqInChat = count; break; }
+      }
+      if (turnSeqInChat === null) {
+        const allTurns = document.querySelectorAll?.('ms-chat-turn')?.length || 0;
+        if (allTurns > 0) turnSeqInChat = Math.max(1, Math.ceil(allTurns / 2));
+      }
+    } catch {}
+    let thinkingLevel = '';
+    try {
+      const levelEl = document.querySelector?.('ms-thinking-level-selector mat-select, [aria-label*="Thinking level" i], mat-select[aria-label*="thinking" i]');
+      if (levelEl) {
+        const txt = String(levelEl.value || levelEl.innerText || levelEl.textContent || '').replace(/\s+/g, ' ').trim();
+        const m = txt.match(/\b(minimal|low|medium|high|off|auto)\b/i);
+        if (m) thinkingLevel = m[1][0].toUpperCase() + m[1].slice(1).toLowerCase();
+      }
+    } catch {}
+    let groundingOn = null;
+    try {
+      const gEl = document.querySelector?.('[aria-label*="Grounding with Google Search" i] button[role="switch"], [aria-label*="Grounding with Google Search" i][role="switch"], button[role="switch"][aria-label*="Grounding" i]');
+      if (gEl) {
+        const checked = gEl.getAttribute?.('aria-checked');
+        if (checked === 'true' || checked === 'false') groundingOn = checked === 'true';
+      }
+    } catch {}
+    let billingMode = 'unknown';
+    try {
+      const paidBadge = document.querySelector?.('[data-testid*="paid" i], [aria-label*="API key billing" i], .paid-tier-badge');
+      if (paidBadge && isBackgroundVisible(paidBadge)) billingMode = 'paid_key';
+      else {
+        const bodyBadge = [...(document.querySelectorAll?.('ms-run-settings button, header button, .tier-badge') || [])]
+          .find(el => /\bpaid\s+tier\b|\bapi\s+key\s+active\b/i.test(String(el.innerText || el.textContent || '')));
+        if (bodyBadge && isBackgroundVisible(bodyBadge)) billingMode = 'paid_key';
+      }
+    } catch {}
+    let thinkingDurationMs = null;
+    if (scope) {
+      try {
+        // Check header elements before full chunk bodies so quoted prose doesn't override real duration.
+        const headerNodes = scope.querySelectorAll?.('mat-expansion-panel-header, .thought-header, .thinking-header') || [];
+        const fallbackNodes = scope.querySelectorAll?.('ms-thought-chunk, .thought-container, .thinking-container') || [];
+        for (const n of [...headerNodes, ...fallbackNodes]) {
+          const t = String(n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
+          const hm = t.match(/\bthought(?:\s+for)?\s+(\d+(?:\.\d+)?)\s*(?:m|min|minutes?)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)\b/i);
+          if (hm) {
+            thinkingDurationMs = Math.round(Number(hm[1]) * 60_000 + Number(hm[2]) * 1000);
+            break;
+          }
+          const m = t.match(/\bthought(?:\s+for)?\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?|m|min|minutes?)\b/i);
+          if (m) {
+            const v = Number(m[1]);
+            const u = m[2].toLowerCase();
+            if (Number.isFinite(v) && v >= 0) {
+              thinkingDurationMs = Math.round(u === 'ms' ? v : (u.startsWith('m')) ? v * 60_000 : v * 1000);
+              break;
+            }
+          }
+        }
+      } catch {}
+    }
+    return {
+      accountKey,
+      accountSource,
+      urlSlot,
+      promptId,
+      turnSeqInChat,
+      thinkingLevel,
+      groundingOn,
+      billingMode,
+      thinkingDurationMs
+    };
+  }
+
   function status(inventoryPaths = [], { sawGeneration = false, draftCandidate = null, lastSentCandidate = null } = {}) {
     const tokenUsage = readTokenUsage(document) || { used: estimateChatTokens(document), limit: siteDefaultTokenLimit(), source: 'estimated' };
     const originalTask = extractOriginalTask(document);
@@ -665,6 +862,7 @@
       const errMsg = globalErr?.msg || (!generating && sawGeneration ? 'Model reply missing after run stopped' : '');
       const errType = globalErr?.type || (!generating && sawGeneration ? 'retryable' : '');
       const errSource = globalErr?.source || (!generating && sawGeneration ? 'missing_reply' : '');
+      const usageMeta = detectUsageMeta(null);
       return {
         generating,
         hasReply: false,
@@ -688,6 +886,7 @@
         draftText,
         draftMatches,
         draftMatchesLastSent,
+        usageMeta,
         tabHidden: Boolean(typeof document !== 'undefined' && document?.hidden === true)
       };
     }
@@ -707,6 +906,7 @@
       ? fullText
       : `${fullText.slice(0, 4000)}\n...\n${fullText.slice(-8000)}`;
     const fpKeys = [...requests, ...dirs.map(d => 'DIR:' + d), ...rags.map(q => 'RAG:' + q), ...execRequests.map(x => 'EXEC:' + x.fp)];
+    const usageMeta = detectUsageMeta(scope);
     return {
       generating,
       hasReply: true,
@@ -732,6 +932,7 @@
       draftText,
       draftMatches,
       draftMatchesLastSent,
+      usageMeta,
       tabHidden: Boolean(typeof document !== 'undefined' && document?.hidden === true)
     };
   }
@@ -750,6 +951,10 @@
     latest: msg => latestReply(msg.inventoryPaths || []),
     status: msg => status(msg.inventoryPaths || [], { sawGeneration: !!msg.sawGeneration, draftCandidate: msg.draftCandidate, lastSentCandidate: msg.lastSentCandidate }),
     clearDraft: msg => clearStaleDraft(msg.expected),
+    getAccountKey: async () => {
+      const accountKey = await refreshAccountKeyAsync();
+      return { ok: true, accountKey, accountSource: accountKey ? 'dom_hash' : 'none' };
+    },
     stopGeneration: () => stopGeneration(),
     switchModel: msg => switchModel({ candidates: msg.candidates, triedModels: msg.triedModels }),
     selectedFiles: () => ({ files: selectedFiles() }),

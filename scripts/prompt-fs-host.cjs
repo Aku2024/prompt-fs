@@ -41,6 +41,8 @@ const HOST_LOG_PATH = path.join(LOG_DIR, 'host.jsonl');
 const PANEL_LOG_PATH = path.join(LOG_DIR, 'panel.jsonl');
 const HANDOFFS_DIR = path.join(CONFIG_DIR, 'handoffs');
 const HANDOFF_MAX_BYTES = 256 * 1024;
+const USAGE_DIR = path.join(CONFIG_DIR, 'usage');
+const USAGE_MAX_EVENT_BYTES = 16 * 1024;
 
 function redactSecrets(text) {
   let s = String(text ?? '');
@@ -1271,6 +1273,475 @@ function handleHandoffLoad(id, msg) {
   try {
     const handoff = loadHandoffRecord(msg?.folder || '');
     sendMessage({ id, ok: true, handoff: handoff || null });
+  } catch (e) {
+    sendMessage({ id, ok: false, error: redactSecrets(e.message || String(e)) });
+  }
+}
+
+// ---- Empirical AI Studio usage ledger (append-only JSONL, DST-safe Pacific day) ----
+const PACIFIC_DAY_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Los_Angeles',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit'
+});
+const USAGE_KINDS = new Set(['turn_sent', 'turn_end', 'quota_hit']);
+const USAGE_OUTCOMES = new Set(['ok', 'quota', 'error', 'safety', 'aborted', 'pending']);
+const USAGE_TOKEN_SOURCES = new Set(['page', 'estimated']);
+const USAGE_BILLING_MODES = new Set(['paid_key', 'free', 'pro', 'unknown']);
+const USAGE_QUOTA_KINDS = new Set(['token_cap', 'rate_or_rpd', 'unknown']);
+const RATE_OR_RPD_RE = /\b(?:tpm|rpm|rpd|429|too\s+many\s+requests?|per\s+minute|per\s+second|rate\s+limit|requests?\s+per\s+day|requests?\s*\/\s*(?:day|min|sec)|tokens?\s*\/\s*min|daily\s+request\s+limit|daily\s+limit\s+of\s+requests?)\b/i;
+
+function isValidCalendarDay(day) {
+  const m = String(day || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
+
+function scrubEmails(text) {
+  return String(text || '').replace(/\S+@\S+\.\S+/g, '[REDACTED_EMAIL]');
+}
+
+function scrubUsageSecrets(text) {
+  return redactSecrets(scrubEmails(text))
+    .replace(/\bya29\.[A-Za-z0-9_-]+/g, '[REDACTED_OAUTH]')
+    .replace(/\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED_JWT]')
+    .replace(/([?&](?:key|api_key|access_token|refresh_token)=)[^&\s]+/gi, '$1[REDACTED]');
+}
+
+function classifyQuotaKind(errorSnippet) {
+  const s = String(errorSnippet || '').trim();
+  if (!s) return 'unknown';
+  if (RATE_OR_RPD_RE.test(s)) return 'rate_or_rpd';
+  if (/\b(?:tokens?|context\s+budget|quota\s+exceeded|daily\s+limit|usage\s+limit|try\s+again\s+tomorrow|free\s+plan\s+limit|pro\s+limit|token\s+quota|token\s+limit)\b/i.test(s)) {
+    return 'token_cap';
+  }
+  return 'unknown';
+}
+
+function isDomHashAccountKey(k) {
+  return typeof k === 'string' && /^[a-f0-9]{8}$/i.test(k);
+}
+
+function preferAccountKey(a, b) {
+  const sa = sanitizeUsageAccountKey(a);
+  const sb = sanitizeUsageAccountKey(b);
+  if (isDomHashAccountKey(sa)) return sa;
+  if (isDomHashAccountKey(sb)) return sb;
+  if (sa !== 'unknown') return sa;
+  return sb;
+}
+
+function pacificDayKey(tsMs = Date.now()) {
+  const d = new Date(Number.isFinite(Number(tsMs)) ? Number(tsMs) : Date.now());
+  const parts = PACIFIC_DAY_FMT.formatToParts(d);
+  const y = parts.find(p => p.type === 'year')?.value || '1970';
+  const m = parts.find(p => p.type === 'month')?.value || '01';
+  const day = parts.find(p => p.type === 'day')?.value || '01';
+  return `${y}-${m}-${day}`;
+}
+
+function usageMonthFile(pacificDay, usageDir = USAGE_DIR) {
+  const match = String(pacificDay || '').match(/^(\d{4}-\d{2})-\d{2}$/);
+  const ym = match ? match[1] : pacificDayKey().slice(0, 7);
+  return path.join(usageDir, `events-${ym}.jsonl`);
+}
+
+function sanitizeUsageAccountKey(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /[@\s]/.test(s)) return 'unknown';
+  if (/^[a-f0-9]{8}$/i.test(s)) return s.toLowerCase();
+  if (/^(?:prof|slot|local):[a-zA-Z0-9_-]{1,24}$/.test(s)) return s;
+  return 'unknown';
+}
+
+function safeNonNegInt(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function sanitizeUsageEvent(raw = {}) {
+  const kind = String(raw?.kind || '').trim();
+  if (!USAGE_KINDS.has(kind)) throw Error(`Unsupported usage event kind: ${kind || '(empty)'}`);
+  const tsNum = Number(raw?.ts);
+  const ts = Number.isFinite(tsNum) && tsNum > 0 ? Math.round(tsNum) : Date.now();
+  const pacificDay = isValidCalendarDay(raw?.pacificDay)
+    ? String(raw.pacificDay)
+    : pacificDayKey(ts);
+  const accountKey = sanitizeUsageAccountKey(raw?.accountKey);
+  const model = scrubUsageSecrets(String(raw?.model || '').replace(/[\r\n\t]+/g, ' ').trim()).slice(0, 80) || 'unknown';
+  const promptId = /^[A-Za-z0-9_-]{1,80}$/.test(String(raw?.promptId || '')) ? String(raw.promptId) : '';
+  const turnId = /^[A-Za-z0-9_.:-]{1,80}$/.test(String(raw?.turnId || '')) ? String(raw.turnId) : '';
+  const replyFingerprint = /^[A-Za-z0-9_.:-]{1,80}$/.test(String(raw?.replyFingerprint || '')) ? String(raw.replyFingerprint) : '';
+  const outcomeRaw = String(raw?.outcome || (kind === 'quota_hit' ? 'quota' : 'pending')).trim().toLowerCase();
+  const outcome = USAGE_OUTCOMES.has(outcomeRaw) ? outcomeRaw : 'pending';
+  const sourceRaw = String(raw?.tokenSource || 'estimated').trim().toLowerCase();
+  const tokenSource = USAGE_TOKEN_SOURCES.has(sourceRaw) ? sourceRaw : 'estimated';
+  const billingRaw = String(raw?.billingMode || 'unknown').trim().toLowerCase();
+  const billingMode = USAGE_BILLING_MODES.has(billingRaw) ? billingRaw : 'unknown';
+  const thinkingLevel = scrubUsageSecrets(String(raw?.thinkingLevel || '').replace(/[\r\n\t]+/g, ' ').trim()).slice(0, 24);
+  const ev = {
+    v: 1,
+    kind,
+    ts,
+    pacificDay,
+    accountKey,
+    model,
+    tokenSource,
+    outcome,
+    billingMode
+  };
+  if (turnId) ev.turnId = turnId;
+  if (replyFingerprint) ev.replyFingerprint = replyFingerprint;
+  if (promptId) ev.promptId = promptId;
+  const turnSeq = safeNonNegInt(raw?.turnSeqInChat);
+  if (turnSeq !== null) ev.turnSeqInChat = turnSeq;
+  if (thinkingLevel) ev.thinkingLevel = thinkingLevel;
+  if (typeof raw?.groundingOn === 'boolean') ev.groundingOn = raw.groundingOn;
+  if (typeof raw?.preReplyCaptured === 'boolean') ev.preReplyCaptured = raw.preReplyCaptured;
+  const preReplyTokens = safeNonNegInt(raw?.preReplyTokens);
+  if (preReplyTokens !== null) ev.preReplyTokens = preReplyTokens;
+  const beforeSendTokens = safeNonNegInt(raw?.beforeSendTokens);
+  if (beforeSendTokens !== null) ev.beforeSendTokens = beforeSendTokens;
+  const postReplyTokens = safeNonNegInt(raw?.postReplyTokens);
+  if (postReplyTokens !== null) ev.postReplyTokens = postReplyTokens;
+  const visibleOutTok = safeNonNegInt(raw?.visibleOutTok);
+  if (visibleOutTok !== null) ev.visibleOutTok = visibleOutTok;
+  const estUserTokens = safeNonNegInt(raw?.estUserTokens);
+  if (estUserTokens !== null) ev.estUserTokens = estUserTokens;
+  const thinkingDurationMs = safeNonNegInt(raw?.thinkingDurationMs);
+  if (thinkingDurationMs !== null) ev.thinkingDurationMs = thinkingDurationMs;
+  const resetMs = safeNonNegInt(raw?.resetMs);
+  if (resetMs !== null && resetMs > 0) ev.resetMs = resetMs;
+  if (raw?.errorSnippet) {
+    const cleanErr = scrubUsageSecrets(String(raw.errorSnippet).replace(/\s+/g, ' ').trim()).slice(0, 200);
+    if (cleanErr) ev.errorSnippet = cleanErr;
+  }
+  if (kind === 'quota_hit') {
+    const qkRaw = String(raw?.quotaKind || '').trim().toLowerCase();
+    ev.quotaKind = USAGE_QUOTA_KINDS.has(qkRaw) ? qkRaw : classifyQuotaKind(ev.errorSnippet);
+  }
+  const line = JSON.stringify(ev);
+  if (Buffer.byteLength(line, 'utf8') > USAGE_MAX_EVENT_BYTES) {
+    delete ev.errorSnippet;
+  }
+  if (Buffer.byteLength(JSON.stringify(ev), 'utf8') > USAGE_MAX_EVENT_BYTES) {
+    throw Error('Usage event exceeds max size.');
+  }
+  return ev;
+}
+
+function appendUsageEvent(raw, { usageDir = USAGE_DIR } = {}) {
+  const ev = sanitizeUsageEvent(raw);
+  try {
+    const st = fs.lstatSync(usageDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) throw Error('Usage directory must be a real directory.');
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+    fs.mkdirSync(usageDir, { recursive: true, mode: 0o700 });
+  }
+  const filePath = usageMonthFile(ev.pacificDay, usageDir);
+  const line = JSON.stringify(ev) + '\n';
+  withFileLock(filePath + '.lock', () => {
+    try {
+      const fst = fs.lstatSync(filePath);
+      if (fst.isSymbolicLink() || !fst.isFile()) throw Error('Usage ledger file must be a regular file.');
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0);
+    const fd = fs.openSync(filePath, flags, 0o600);
+    try {
+      fs.writeSync(fd, line, undefined, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(filePath, 0o600); } catch {}
+    }
+  });
+  return { filePath, event: ev };
+}
+
+function readUsageEvents({ usageDir = USAGE_DIR, maxFiles = 3, targetDay = '' } = {}) {
+  let entries;
+  try { entries = fs.readdirSync(usageDir, { withFileTypes: true }); } catch { return []; }
+  const all = entries
+    .filter(e => e.isFile() && /^events-\d{4}-\d{2}\.jsonl$/.test(e.name))
+    .map(e => e.name)
+    .sort();
+  const picked = new Set(all.slice(-Math.max(1, Math.min(24, Number(maxFiles) || 3))));
+  if (isValidCalendarDay(targetDay)) {
+    const want = `events-${targetDay.slice(0, 7)}.jsonl`;
+    if (all.includes(want)) picked.add(want);
+  }
+  const files = [...picked].sort();
+  const out = [];
+  for (const name of files) {
+    const filePath = path.join(usageDir, name);
+    let content = '';
+    try { content = fs.readFileSync(filePath, 'utf8'); } catch { continue; }
+    for (const line of content.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj && typeof obj === 'object' && USAGE_KINDS.has(obj.kind)) out.push(obj);
+      } catch {}
+    }
+  }
+  return out;
+}
+
+function summarizeUsage({ pacificDay = '', accountKey = '', model = '', maxFiles = 3, usageDir = USAGE_DIR } = {}) {
+  const targetDay = isValidCalendarDay(pacificDay) ? String(pacificDay) : pacificDayKey();
+  const filterAccRaw = String(accountKey || '').trim();
+  const filterAcc = filterAccRaw ? sanitizeUsageAccountKey(filterAccRaw) : '';
+  const invalidFilter = Boolean(filterAccRaw && filterAcc === 'unknown' && filterAccRaw.toLowerCase() !== 'unknown');
+  const filterModel = String(model || '').trim().toLowerCase();
+  const events = invalidFilter ? [] : readUsageEvents({ usageDir, maxFiles, targetDay });
+
+  // Merge turn_sent + turn_end by turnId so each logical turn is counted once.
+  // Always prefer a real captured page-sourced preReplyTokens over an estimated one.
+  const isCapturedPage = ev => ev && ev.tokenSource === 'page' && safeNonNegInt(ev.preReplyTokens) !== null && ev.preReplyCaptured !== false;
+  const pickPreAndSource = (sentEv, endEv) => {
+    const sentPage = isCapturedPage(sentEv);
+    const endPage = isCapturedPage(endEv);
+    if (endPage) return { preReplyTokens: safeNonNegInt(endEv.preReplyTokens), preReplyCaptured: true, tokenSource: 'page' };
+    if (sentPage) return { preReplyTokens: safeNonNegInt(sentEv.preReplyTokens), preReplyCaptured: true, tokenSource: 'page' };
+    const fallbackPre = safeNonNegInt(endEv?.preReplyTokens) ?? safeNonNegInt(sentEv?.preReplyTokens) ?? null;
+    return { preReplyTokens: fallbackPre, preReplyCaptured: false, tokenSource: 'estimated' };
+  };
+
+  const turns = new Map();
+  let anonSeq = 0;
+  const rawQuotaHits = [];
+  for (const ev of events) {
+    if (ev.kind === 'quota_hit') { rawQuotaHits.push(ev); continue; }
+    const key = ev.turnId || `${ev.pacificDay}:${ev.accountKey}:${ev.ts}:${++anonSeq}`;
+    const prev = turns.get(key);
+    if (!prev) {
+      const cap = isCapturedPage(ev);
+      turns.set(key, {
+        ...ev,
+        sentTs: ev.kind === 'turn_sent' ? ev.ts : ev.ts,
+        preReplyCaptured: cap,
+        tokenSource: cap ? 'page' : 'estimated',
+        outcome: ev.kind === 'turn_end' ? (ev.outcome || 'ok') : 'pending'
+      });
+    } else if (ev.kind === 'turn_sent') {
+      const picked = pickPreAndSource(ev, prev);
+      turns.set(key, {
+        ...prev,
+        sentTs: ev.ts,
+        pacificDay: ev.pacificDay || prev.pacificDay,
+        model: ev.model && ev.model !== 'unknown' ? ev.model : prev.model,
+        accountKey: preferAccountKey(ev.accountKey, prev.accountKey),
+        promptId: ev.promptId || prev.promptId || '',
+        turnSeqInChat: ev.turnSeqInChat ?? prev.turnSeqInChat ?? null,
+        thinkingLevel: prev.thinkingLevel || ev.thinkingLevel || '',
+        groundingOn: typeof prev.groundingOn === 'boolean' ? prev.groundingOn : ev.groundingOn,
+        billingMode: prev.billingMode && prev.billingMode !== 'unknown' ? prev.billingMode : (ev.billingMode || 'unknown'),
+        beforeSendTokens: ev.beforeSendTokens ?? prev.beforeSendTokens ?? null,
+        estUserTokens: ev.estUserTokens ?? prev.estUserTokens ?? null,
+        ...picked
+      });
+    } else {
+      // turn_end arrives after turn_sent: preserve turn_sent's pacificDay/model, upgrade accountKey to DOM hash if available.
+      const picked = pickPreAndSource(prev, ev);
+      turns.set(key, {
+        ...prev,
+        accountKey: preferAccountKey(prev.accountKey, ev.accountKey),
+        outcome: ev.outcome || prev.outcome || 'ok',
+        postReplyTokens: safeNonNegInt(ev.postReplyTokens) ?? safeNonNegInt(prev.postReplyTokens) ?? null,
+        visibleOutTok: picked.tokenSource === 'page' ? (safeNonNegInt(ev.visibleOutTok) ?? safeNonNegInt(prev.visibleOutTok) ?? null) : null,
+        thinkingDurationMs: ev.thinkingDurationMs ?? prev.thinkingDurationMs ?? null,
+        resetMs: ev.resetMs ?? prev.resetMs ?? null,
+        ...picked
+      });
+    }
+  }
+
+  // Reconcile quota_hit accountKey with merged turns before deduplicating and summing.
+  const seenQuotaKeys = new Set();
+  const quotaHits = [];
+  for (const rawQ of rawQuotaHits) {
+    const linked = rawQ.turnId ? turns.get(rawQ.turnId) : null;
+    const q = linked ? {
+      ...rawQ,
+      accountKey: preferAccountKey(linked.accountKey, rawQ.accountKey),
+      model: linked.model && linked.model !== 'unknown' ? linked.model : rawQ.model,
+      pacificDay: linked.pacificDay || rawQ.pacificDay
+    } : rawQ;
+    const dk = q.turnId
+      ? `t:${q.pacificDay}:${q.accountKey}:${q.model}:${q.turnId}`
+      : q.replyFingerprint
+      ? `fp:${q.pacificDay}:${q.accountKey}:${q.model}:${q.replyFingerprint}`
+      : `ts:${q.pacificDay}:${q.accountKey}:${q.model}:${Math.floor((q.ts || 0) / 60_000)}`;
+    if (seenQuotaKeys.has(dk)) continue;
+    seenQuotaKeys.add(dk);
+    quotaHits.push(q);
+  }
+
+  const pageTurnList = [];
+  const today = {
+    pacificDay: targetDay,
+    inputTokensPage: 0,
+    visibleOutTokPage: 0,
+    inputTokensEst: 0,
+    turns: 0,
+    pageTurns: 0,
+    estTurns: 0,
+    errors: 0,
+    safetyBlocks: 0,
+    aborts: 0,
+    quotaHits: 0
+  };
+  const byBucket = new Map();
+  const ensureBucket = (acc, mod) => {
+    const k = `${acc}\t${mod}`;
+    if (!byBucket.has(k)) {
+      byBucket.set(k, {
+        accountKey: acc,
+        model: mod,
+        inputTokensPage: 0,
+        visibleOutTokPage: 0,
+        inputTokensEst: 0,
+        turns: 0,
+        pageTurns: 0,
+        estTurns: 0,
+        errors: 0,
+        safetyBlocks: 0,
+        aborts: 0,
+        quotaHits: 0
+      });
+    }
+    return byBucket.get(k);
+  };
+
+  for (const t of turns.values()) {
+    const realPageIn = safeNonNegInt(t.preReplyTokens);
+    const isPage = t.tokenSource === 'page' && realPageIn !== null;
+    const inTok = isPage ? realPageIn : (safeNonNegInt(t.preReplyTokens) ?? safeNonNegInt(t.estUserTokens) ?? 0);
+    const outTok = isPage ? (safeNonNegInt(t.visibleOutTok) ?? 0) : 0;
+    if (isPage) {
+      pageTurnList.push({
+        pacificDay: t.pacificDay,
+        accountKey: t.accountKey,
+        model: t.model,
+        ts: t.sentTs || t.ts || 0,
+        pageIn: realPageIn
+      });
+    }
+    if (t.pacificDay !== targetDay) continue;
+    if (filterAcc && t.accountKey !== filterAcc) continue;
+    if (filterModel && String(t.model || '').toLowerCase() !== filterModel) continue;
+
+    today.turns += 1;
+    const b = ensureBucket(t.accountKey, t.model);
+    b.turns += 1;
+    if (isPage) {
+      today.pageTurns += 1;
+      today.inputTokensPage += realPageIn;
+      today.visibleOutTokPage += outTok;
+      b.pageTurns += 1;
+      b.inputTokensPage += realPageIn;
+      b.visibleOutTokPage += outTok;
+    } else {
+      today.estTurns += 1;
+      today.inputTokensEst += inTok;
+      b.estTurns += 1;
+      b.inputTokensEst += inTok;
+    }
+    if (t.outcome === 'error') { today.errors += 1; b.errors += 1; }
+    else if (t.outcome === 'safety') { today.safetyBlocks += 1; b.safetyBlocks += 1; }
+    else if (t.outcome === 'aborted') { today.aborts += 1; b.aborts += 1; }
+  }
+
+  // Learn empirical caps using cumulative page-source input tokens UP TO q.ts (never post-hit turns),
+  // and exclude TPM/RPM/RPD rate-limit hits from poisoning minObservedPageInputTokens.
+  const learnedMap = new Map();
+  for (const q of quotaHits) {
+    if (filterAcc && q.accountKey !== filterAcc) continue;
+    if (filterModel && String(q.model || '').toLowerCase() !== filterModel) continue;
+    if (q.pacificDay === targetDay) {
+      today.quotaHits += 1;
+      const b = ensureBucket(q.accountKey, q.model);
+      b.quotaHits += 1;
+    }
+    const qKind = q.quotaKind || classifyQuotaKind(q.errorSnippet);
+    const qTs = q.ts || 0;
+    let observedPageTokens = 0;
+    for (const pt of pageTurnList) {
+      if (pt.pacificDay === q.pacificDay && pt.accountKey === q.accountKey && pt.model === q.model && pt.ts <= qTs) {
+        observedPageTokens += pt.pageIn;
+      }
+    }
+    if (observedPageTokens === 0 && isCapturedPage(q)) {
+      observedPageTokens = safeNonNegInt(q.preReplyTokens) || 0;
+    }
+    const ck = `${q.accountKey}\t${q.model}`;
+    const prev = learnedMap.get(ck) || {
+      accountKey: q.accountKey,
+      model: q.model,
+      hits: 0,
+      rpdHits: 0,
+      unknownHits: 0,
+      minObservedPageInputTokens: null,
+      latestObservedPageInputTokens: null,
+      lastHitAt: 0,
+      lastTokenCapHitAt: 0,
+      lastResetMs: null
+    };
+    prev.hits += 1;
+    // ONLY confirmed token_cap hits update minObservedPageInputTokens (never rate_or_rpd or unknown).
+    if (qKind === 'rate_or_rpd') {
+      prev.rpdHits += 1;
+    } else if (qKind === 'token_cap' && observedPageTokens > 0) {
+      prev.minObservedPageInputTokens = prev.minObservedPageInputTokens == null
+        ? observedPageTokens
+        : Math.min(prev.minObservedPageInputTokens, observedPageTokens);
+      if (qTs >= prev.lastTokenCapHitAt) {
+        prev.lastTokenCapHitAt = qTs;
+        prev.latestObservedPageInputTokens = observedPageTokens;
+        prev.lastResetMs = safeNonNegInt(q.resetMs);
+      }
+    } else if (qKind === 'unknown') {
+      prev.unknownHits += 1;
+    }
+    if (qTs >= prev.lastHitAt) prev.lastHitAt = qTs;
+    learnedMap.set(ck, prev);
+  }
+
+  return {
+    pacificDay: targetDay,
+    today,
+    buckets: [...byBucket.values()].sort((a, b) => (b.inputTokensPage + b.inputTokensEst) - (a.inputTokensPage + a.inputTokensEst)),
+    learnedCaps: [...learnedMap.values()].filter(c => c.hits >= 1),
+    totalEvents: events.length
+  };
+}
+
+function handleUsageAppend(id, msg) {
+  try {
+    const saved = appendUsageEvent(msg?.event || msg);
+    sendMessage({ id, ok: true, event: saved.event });
+  } catch (e) {
+    sendMessage({ id, ok: false, error: redactSecrets(e.message || String(e)) });
+  }
+}
+
+function handleUsageSummary(id, msg) {
+  try {
+    const summary = summarizeUsage({
+      pacificDay: msg?.pacificDay || '',
+      accountKey: msg?.accountKey || '',
+      model: msg?.model || '',
+      maxFiles: msg?.maxFiles || 3
+    });
+    sendMessage({ id, ok: true, summary });
   } catch (e) {
     sendMessage({ id, ok: false, error: redactSecrets(e.message || String(e)) });
   }
@@ -3867,6 +4338,8 @@ function handleMessage(msg) {
       case 'logClear': return handleLogClear(id);
       case 'handoffSave': return handleHandoffSave(id, msg);
       case 'handoffLoad': return handleHandoffLoad(id, msg);
+      case 'usageAppend': return handleUsageAppend(id, msg);
+      case 'usageSummary': return handleUsageSummary(id, msg);
       default:
         logHost('warn', 'host.unknown_action', { action: String(msg.action || '') });
         return sendMessage({ id, ok: false, error: 'Unknown host action: ' + String(msg.action || '') });
@@ -3996,5 +4469,15 @@ module.exports = {
   loadHandoffRecord,
   handleHandoffSave,
   handleHandoffLoad,
+  USAGE_DIR,
+  USAGE_MAX_EVENT_BYTES,
+  pacificDayKey,
+  usageMonthFile,
+  sanitizeUsageAccountKey,
+  sanitizeUsageEvent,
+  appendUsageEvent,
+  summarizeUsage,
+  handleUsageAppend,
+  handleUsageSummary,
   __setSendMessageForTest: fn => { if (typeof fn === 'function') sendMessage = fn; }
 };

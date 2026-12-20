@@ -67,6 +67,8 @@
       retryErrorMsg: '',
       lastResumePrompt: '',
       lastAutoSentPrompt: '',
+      activeUsageTurn: null,
+      lastUsageMeta: null,
       pendingErrorFp: '',
       handledReplies: new Set(),
       deferredRequests: [],
@@ -146,6 +148,18 @@
   autoStopBtn.hidden = true;
   const autoSessionsEl = h('div', { id: 'auto-sessions', className: 'auto-sessions', hidden: '' });
   autoSessionsEl.hidden = true;
+  const usageSummaryEl = h('span', { id: 'usage-summary', text: 'Usage · —' });
+  const usageMetaEl = h('div', { id: 'usage-meta', className: 'usage-meta', text: 'No AI Studio turns recorded today yet.' });
+  const usageListEl = h('div', { id: 'usage-list', className: 'usage-list' });
+  const usageCapsEl = h('div', { id: 'usage-caps', className: 'usage-meta', text: 'No quota hit recorded yet.' });
+  const usageDetailsEl = h('details', { id: 'usage-details', className: 'usage-details' },
+    h('summary', {}, usageSummaryEl),
+    h('div', { className: 'usage-body' },
+      usageMetaEl,
+      usageListEl,
+      usageCapsEl,
+      h('div', { className: 'actions' },
+        h('button', { id: 'usage-refresh', className: 'small', text: 'Refresh' }))));
   const gitAutoInfoEl = h('div', { id: 'git-auto-info', className: 'git-auto-info', text: '' });
   const gitAutoBarEl = h('div', { id: 'git-auto-bar', className: 'git-auto-bar', hidden: '' },
     gitAutoInfoEl,
@@ -465,7 +479,8 @@
         h('div', { id: 'auto-meta', className: 'auto-meta', text: 'Auto-serve off' }),
         gitAutoBarEl,
         colabBarEl,
-        autoSessionsEl),
+        autoSessionsEl,
+        usageDetailsEl),
       h('div', { className: 'status-bar' },
         h('div', { id: 'status', role: 'status', 'aria-live': 'polite', text: 'Link your project folder to start.' }),
         quickUndoBtn),
@@ -1755,7 +1770,7 @@
     const activeSessionName = String(activeOwned?.name || '');
     const syncMatchesTarget = colabLastSyncAt != null &&
       colabSyncedFolder === (dir?.name || '') &&
-      (!colabSyncedSession || !activeSessionName || colabSyncedSession === activeSessionName);
+      Boolean(colabSyncedSession && activeSessionName && colabSyncedSession === activeSessionName);
     const syncNote = !syncMatchesTarget
       ? 'not synced yet — run COLAB_SYNC before remote repo jobs'
       : colabDirtySinceSync
@@ -1814,7 +1829,13 @@
     if (item?.kind !== 'cmd') return false;
     const cmd = String(item.code || '').trim();
     if (!cmd || /(?:>>?|\||;|&&|\|\||\r|\n|\$\(|`)/.test(cmd)) return false;
-    return /^(?:git\s+(?:status|log|diff|show|grep|branch|rev-parse|ls-files)\b|(?:ls|dir|pwd|whoami|echo|cat|type|head|tail|wc|rg|grep|findstr|which|where)\b|(?:npm|pnpm|yarn)\s+test\b|node\s+--test\b|(?:python3?\s+-m\s+)?pytest\b)/i.test(cmd);
+    // Block arbitrary command execution / file-output flags on inspection commands.
+    if (/--pre(?:-glob)?(?:=|\s)|--open-files-in-pager(?:=|\s|$)|--ext-diff\b|(?:^|\s)-O(?:\S|\s|$)/i.test(cmd)) return false;
+    if (/^git\s+(?:diff|log|show)\b/i.test(cmd) && /(?:^|\s)(?:--out(?:p(?:u(?:t)?)?)?(?:=|\s)|-o(?:\s|$))/i.test(cmd)) return false;
+    if (/^git\s+branch\b/i.test(cmd)) {
+      return /^git\s+branch(?:\s+(?:--show-current|--list|-l|-a|-r|-v|-vv|--all|--remotes|--verbose))*$/i.test(cmd);
+    }
+    return /^(?:git\s+(?:status|log|diff|show|grep|rev-parse|ls-files)\b|(?:ls|dir|pwd|whoami|echo|cat|type|head|tail|wc|rg|grep|findstr|which|where)\b)/i.test(cmd);
   }
   function invalidateColabStatus() {
     colabStatusAt = null;
@@ -3228,9 +3249,358 @@
     }
     autoSessionsEl.hidden = false;
   }
+  // ---- Empirical AI Studio Usage Meter (Phase A, no hardcoded TIER_CAPS) ----
+  const USAGE_PROFILE_KEY = 'usage:profileId';
+  const USAGE_NICKNAMES_KEY = 'usage:nicknames';
+  let usageProfileId = '';
+  const USAGE_PACIFIC_FMT = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  });
+  function localPacificDayKey(tsMs = Date.now()) {
+    const parts = USAGE_PACIFIC_FMT.formatToParts(new Date(tsMs));
+    const y = parts.find(p => p.type === 'year')?.value || '1970';
+    const m = parts.find(p => p.type === 'month')?.value || '01';
+    const d = parts.find(p => p.type === 'day')?.value || '01';
+    return `${y}-${m}-${d}`;
+  }
+  let usageNicknames = {};
+  let lastUsageSummary = null;
+  let usageRefreshTimer = null;
+  let usagePrefsPromise = null;
+  let editingUsageAccountKey = '';
+
+  function ensureUsagePrefs() {
+    if (usageProfileId) return Promise.resolve();
+    if (usagePrefsPromise) return usagePrefsPromise;
+    usagePrefsPromise = (async () => {
+      try {
+        const got = await store.get([USAGE_PROFILE_KEY, USAGE_NICKNAMES_KEY]);
+        if (typeof got?.[USAGE_PROFILE_KEY] === 'string' && /^prof:[a-f0-9]{8}$/.test(got[USAGE_PROFILE_KEY])) {
+          usageProfileId = got[USAGE_PROFILE_KEY];
+        } else {
+          const buf = new Uint8Array(4);
+          crypto.getRandomValues(buf);
+          usageProfileId = 'prof:' + [...buf].map(b => b.toString(16).padStart(2, '0')).join('');
+          await store.set({ [USAGE_PROFILE_KEY]: usageProfileId });
+        }
+        if (got?.[USAGE_NICKNAMES_KEY] && typeof got[USAGE_NICKNAMES_KEY] === 'object') {
+          usageNicknames = got[USAGE_NICKNAMES_KEY];
+        }
+      } catch {
+        if (!usageProfileId) usageProfileId = 'prof:00000000';
+      } finally {
+        usagePrefsPromise = null;
+      }
+    })();
+    return usagePrefsPromise;
+  }
+  function usageAccountLabel(key) {
+    const nick = usageNicknames[key];
+    return nick ? `${nick} (${key})` : key;
+  }
+  function resolveUsageAccountKey(st) {
+    const meta = st?.usageMeta || {};
+    if (typeof meta.accountKey === 'string' && /^[a-f0-9]{8}$/i.test(meta.accountKey)) {
+      return meta.accountKey.toLowerCase();
+    }
+    const base = usageProfileId || 'prof:00000000';
+    return Number.isInteger(meta.urlSlot) && meta.urlSlot >= 0 ? `${base}-u${meta.urlSlot}` : base;
+  }
+  function emitUsageEvent(event) {
+    if (typeof chrome?.runtime?.connectNative !== 'function' || hostInstalled === false) return;
+    hostRequest('usageAppend', { event }, { timeoutMs: 4000, silent: true })
+      .then(() => scheduleUsageRefresh())
+      .catch(() => {});
+  }
+  function scheduleUsageRefresh(delayMs = 500) {
+    if (usageRefreshTimer) return;
+    usageRefreshTimer = setTimeout(() => {
+      usageRefreshTimer = null;
+      void refreshUsageSummary();
+    }, delayMs);
+  }
+  function renderUsageSummary(summary) {
+    lastUsageSummary = summary || null;
+    if (!summary?.today) {
+      usageSummaryEl.textContent = 'Usage · —';
+      usageMetaEl.textContent = 'Host usage ledger unavailable.';
+      usageListEl.replaceChildren();
+      usageCapsEl.textContent = 'No quota hit recorded yet.';
+      return;
+    }
+    const t = summary.today;
+    const totalPage = (t.inputTokensPage || 0) + (t.visibleOutTokPage || 0);
+    const estPart = t.inputTokensEst > 0 ? ` (+${formatTokens(t.inputTokensEst)} est.)` : '';
+    const activeSess = viewedTabId != null ? sessions.get(viewedTabId) : null;
+    const activeAcc = activeSess?.lastUsageMeta ? resolveUsageAccountKey({ usageMeta: activeSess.lastUsageMeta }) : '';
+    const activeMod = String(activeSess?.currentModel || '').toLowerCase();
+    const matchedCap = (activeAcc && activeMod)
+      ? (summary.learnedCaps || []).find(c => c.minObservedPageInputTokens > 0 && c.accountKey === activeAcc && String(c.model || '').toLowerCase() === activeMod)
+      : null;
+    const capChip = matchedCap ? ` · cap ~${formatTokens(matchedCap.minObservedPageInputTokens)}` : '';
+    usageSummaryEl.textContent = `Usage · ${formatTokens(totalPage)} tok · ${t.turns}t${capChip}`;
+    usageMetaEl.textContent = `PT ${t.pacificDay} · in ${formatTokens(t.inputTokensPage || 0)} · vis.out ${formatTokens(t.visibleOutTokPage || 0)}${estPart} · ${t.turns} turns (${t.errors || 0} err, ${t.safetyBlocks || 0} safety, ${t.aborts || 0} abort, ${t.quotaHits || 0} quota)`;
+    if (!editingUsageAccountKey) {
+      usageListEl.replaceChildren();
+      const buckets = Array.isArray(summary.buckets) ? summary.buckets : [];
+      for (const b of buckets.slice(0, 8)) {
+        const nickBtn = h('button', { className: 'small usage-nick-btn', text: usageNicknames[b.accountKey] ? 'Rename' : 'Name', title: 'Set optional local nickname for this hashed account key' });
+        const row = h('div', { className: 'usage-row' },
+          h('span', { className: 'usage-row-key', text: `${usageAccountLabel(b.accountKey)} · ${b.model}` }),
+          h('span', { className: 'usage-row-num', text: `${formatTokens((b.inputTokensPage || 0) + (b.visibleOutTokPage || 0))} / ${b.turns}t` }),
+          nickBtn);
+        nickBtn.onclick = () => {
+          editingUsageAccountKey = b.accountKey;
+          // Inline input avoids window.prompt() freezing MV3 side-panel auto-serve timers.
+          const inp = h('input', { type: 'text', className: 'small', value: usageNicknames[b.accountKey] || '', maxLength: 24, placeholder: 'Nickname', 'aria-label': `Nickname for ${b.accountKey}` });
+          const saveNick = async () => {
+            const clean = String(inp.value || '').replace(/\s+/g, ' ').trim().slice(0, 24);
+            if (clean) usageNicknames[b.accountKey] = clean;
+            else delete usageNicknames[b.accountKey];
+            editingUsageAccountKey = '';
+            try { await store.set({ [USAGE_NICKNAMES_KEY]: usageNicknames }); } catch {}
+            renderUsageSummary(lastUsageSummary);
+          };
+          inp.onkeydown = ev => {
+            if (ev.key === 'Enter') { ev.preventDefault(); void saveNick(); }
+            else if (ev.key === 'Escape') { editingUsageAccountKey = ''; renderUsageSummary(lastUsageSummary); }
+          };
+          const okBtn = h('button', { className: 'small usage-nick-btn', text: 'Save' });
+          okBtn.onclick = () => void saveNick();
+          row.replaceChildren(inp, okBtn);
+          inp.focus();
+        };
+        usageListEl.append(row);
+      }
+      if (buckets.length > 8) {
+        usageListEl.append(h('div', { className: 'usage-meta', text: `+${buckets.length - 8} more account/model buckets` }));
+      }
+    }
+    if (Array.isArray(summary.learnedCaps) && summary.learnedCaps.length > 0) {
+      const lines = summary.learnedCaps.map(c => {
+        const val = c.minObservedPageInputTokens > 0 ? `~${formatTokens(c.minObservedPageInputTokens)} page in` : 'pending token-cap hit';
+        const rpd = c.rpdHits ? `, ${c.rpdHits} rpd/rate` : '';
+        return `${usageAccountLabel(c.accountKey)} · ${c.model}: ${val} (${c.hits} hit${c.hits === 1 ? '' : 's'}${rpd})`;
+      });
+      usageCapsEl.textContent = 'Learned caps: ' + lines.join(' | ');
+    } else {
+      usageCapsEl.textContent = 'No quota hit recorded yet (caps are learned empirically, never hardcoded).';
+    }
+  }
+  async function refreshUsageSummary() {
+    if (typeof chrome?.runtime?.connectNative !== 'function' || hostInstalled === false) return;
+    await ensureUsagePrefs();
+    try {
+      const res = await hostRequest('usageSummary', {}, { timeoutMs: 4000, silent: true });
+      if (res?.ok && res.summary) renderUsageSummary(res.summary);
+    } catch {}
+  }
+  function preferDomHash(cur, candidate) {
+    if (typeof cur === 'string' && /^[a-f0-9]{8}$/i.test(cur)) return cur.toLowerCase();
+    if (typeof candidate === 'string' && /^[a-f0-9]{8}$/i.test(candidate)) return candidate.toLowerCase();
+    return cur || candidate || '';
+  }
+  function emitStandaloneQuotaHit(session, st, extra = {}) {
+    if (!session || session.tabHost !== 'aistudio.google.com') return;
+    const meta = st?.usageMeta || session.lastUsageMeta || {};
+    const tu = st?.tokenUsage || session.lastTokenUsage || null;
+    const pageTokens = tu?.source === 'page' && tu.used > 0 ? tu.used : null;
+    const emit = () => {
+      emitUsageEvent({
+        kind: 'quota_hit',
+        ts: Date.now(),
+        pacificDay: localPacificDayKey(),
+        accountKey: resolveUsageAccountKey({ usageMeta: meta }),
+        model: st?.currentModel || session.currentModel || 'unknown',
+        promptId: meta.promptId || '',
+        turnSeqInChat: meta.turnSeqInChat ?? null,
+        thinkingLevel: meta.thinkingLevel || '',
+        groundingOn: typeof meta.groundingOn === 'boolean' ? meta.groundingOn : null,
+        billingMode: meta.billingMode || 'unknown',
+        preReplyTokens: pageTokens,
+        preReplyCaptured: pageTokens != null,
+        tokenSource: pageTokens != null ? 'page' : 'estimated',
+        outcome: 'quota',
+        ...(extra.replyFingerprint ? { replyFingerprint: extra.replyFingerprint } : {}),
+        ...(extra.resetMs ? { resetMs: extra.resetMs } : {}),
+        ...(extra.errorSnippet ? { errorSnippet: extra.errorSnippet } : {})
+      });
+    };
+    if (usageProfileId || (typeof meta.accountKey === 'string' && /^[a-f0-9]{8}$/i.test(meta.accountKey))) emit();
+    else void ensureUsagePrefs().then(emit);
+  }
+  function recordUsageTurnSent(session, promptText, st, { modelOverride = '', freshChat = false } = {}) {
+    if (!session || session.tabHost !== 'aistudio.google.com') return;
+    if (session.activeUsageTurn && !session.activeUsageTurn.closed) {
+      finishUsageTurn(session, 'aborted', null);
+    }
+    const meta = st?.usageMeta || session.lastUsageMeta || {};
+    const tu = st?.tokenUsage || session.lastTokenUsage || null;
+    const beforePage = tu?.source === 'page' && tu.used > 0 ? tu.used : null;
+    const estUserTokens = estimateTokens(promptText || '');
+    const sentAt = Date.now();
+    const pacificDay = localPacificDayKey(sentAt);
+    const turnId = `${session.tabId}:${sentAt}:${Math.random().toString(36).slice(2, 7)}`;
+    const model = modelOverride || st?.currentModel || session.currentModel || 'unknown';
+    const hasDomHash = typeof meta.accountKey === 'string' && /^[a-f0-9]{8}$/i.test(meta.accountKey);
+    const initialAccountKey = hasDomHash ? meta.accountKey.toLowerCase() : (usageProfileId ? resolveUsageAccountKey({ usageMeta: meta }) : '');
+    const hasReplyBaseline = st != null && (st.replyId != null || Boolean(st.replyFingerprint));
+    // Assign activeUsageTurn synchronously so immediate stopSession()/finishUsageTurn() never drops turn_end.
+    const turn = {
+      turnId,
+      sentAt,
+      pacificDay,
+      runId: session.runId,
+      accountKey: initialAccountKey,
+      model,
+      promptId: meta.promptId || '',
+      turnSeqInChat: meta.turnSeqInChat ?? null,
+      thinkingLevel: meta.thinkingLevel || '',
+      groundingOn: typeof meta.groundingOn === 'boolean' ? meta.groundingOn : null,
+      billingMode: meta.billingMode || 'unknown',
+      beforeSendTokens: beforePage,
+      estUserTokens,
+      preReplyTokens: null,
+      preReplyCaptured: false,
+      tokenSource: 'estimated',
+      sentReplyId: st?.replyId ?? null,
+      sentReplyFingerprint: st?.replyFingerprint || '',
+      hasReplyBaseline,
+      requireGenerating: !freshChat && !hasReplyBaseline && st == null,
+      sawGenerating: false,
+      closed: false,
+      sentEmitted: false
+    };
+    session.activeUsageTurn = turn;
+    const emitSent = () => {
+      if (turn.sentEmitted) return;
+      turn.sentEmitted = true;
+      const latestMeta = session.lastUsageMeta || meta;
+      turn.accountKey = preferDomHash(turn.accountKey, resolveUsageAccountKey({ usageMeta: latestMeta }));
+      emitUsageEvent({
+        kind: 'turn_sent',
+        ts: turn.sentAt,
+        pacificDay: turn.pacificDay,
+        turnId: turn.turnId,
+        accountKey: turn.accountKey,
+        model: turn.model,
+        promptId: turn.promptId,
+        turnSeqInChat: turn.turnSeqInChat,
+        thinkingLevel: turn.thinkingLevel,
+        groundingOn: turn.groundingOn,
+        billingMode: turn.billingMode,
+        beforeSendTokens: turn.beforeSendTokens,
+        preReplyTokens: null,
+        preReplyCaptured: false,
+        estUserTokens: turn.estUserTokens,
+        tokenSource: 'estimated',
+        outcome: 'pending'
+      });
+    };
+    if (turn.accountKey) emitSent();
+    else void ensureUsagePrefs().then(emitSent);
+  }
+  function markAutoPromptSent(session, promptText, st, opts = {}) {
+    if (!session) return;
+    session.lastAutoSentPrompt = promptText;
+    recordUsageTurnSent(session, promptText, st, opts);
+  }
+  function captureUsagePreReply(session, st) {
+    const t = session?.activeUsageTurn;
+    if (!t) return;
+    t.sawGenerating = true;
+    const meta = st?.usageMeta;
+    if (meta?.accountKey) t.accountKey = preferDomHash(t.accountKey, meta.accountKey);
+    if (t.preReplyCaptured) return;
+    if (st?.tokenUsage?.source === 'page' && st.tokenUsage.used > 0) {
+      t.preReplyTokens = st.tokenUsage.used;
+      t.tokenSource = 'page';
+      t.preReplyCaptured = true;
+    }
+  }
+  function canCloseUsageTurnOk(turn, st, fingerprint) {
+    if (!turn || !st?.hasReply || st.generating || st.replyError) return false;
+    if (turn.sawGenerating) return true;
+    if (turn.requireGenerating) return false;
+    const newerId = st.replyId != null && turn.sentReplyId != null && st.replyId !== turn.sentReplyId;
+    const newerFp = Boolean(fingerprint && turn.sentReplyFingerprint && fingerprint !== turn.sentReplyFingerprint);
+    const firstReply = !turn.hasReplyBaseline && !turn.requireGenerating && Date.now() - turn.sentAt >= 2000;
+    return newerId || newerFp || firstReply;
+  }
+  function finishUsageTurn(session, outcome, st, extra = {}) {
+    const t = session?.activeUsageTurn;
+    if (!t || t.closed) {
+      if (outcome === 'quota') emitStandaloneQuotaHit(session, st, extra);
+      return;
+    }
+    t.closed = true;
+    session.activeUsageTurn = null;
+    const postTu = st?.tokenUsage || null;
+    const meta = st?.usageMeta || session.lastUsageMeta || {};
+    const postPage = postTu?.source === 'page' && postTu.used > 0 ? postTu.used : null;
+    const preCapturedPage = t.preReplyCaptured === true && t.tokenSource === 'page' && t.preReplyTokens != null;
+    const bothPage = preCapturedPage && postPage != null;
+    // Preserve page token attribution on fast replies / immediate quota hits when preReply wasn't polled mid-generation.
+    const fallbackPage = !preCapturedPage && (outcome === 'quota' || outcome === 'error' || outcome === 'safety' || outcome === 'ok')
+      ? (postPage ?? t.beforeSendTokens ?? null)
+      : null;
+    const resolvedPre = preCapturedPage ? t.preReplyTokens : fallbackPage;
+    const resolvedCaptured = preCapturedPage || fallbackPage != null;
+    const visibleOutTok = bothPage ? Math.max(0, postPage - t.preReplyTokens) : null;
+    const finalSource = resolvedCaptured ? 'page' : 'estimated';
+    const emitEnd = () => {
+      const resolvedLatest = resolveUsageAccountKey({ usageMeta: meta });
+      t.accountKey = preferDomHash(t.accountKey, resolvedLatest);
+      const baseEv = {
+        ts: Date.now(),
+        pacificDay: t.pacificDay,
+        turnId: t.turnId,
+        accountKey: t.accountKey,
+        model: t.model || 'unknown',
+        promptId: meta.promptId || t.promptId || '',
+        turnSeqInChat: meta.turnSeqInChat ?? t.turnSeqInChat ?? null,
+        thinkingLevel: meta.thinkingLevel || t.thinkingLevel || '',
+        groundingOn: typeof meta.groundingOn === 'boolean' ? meta.groundingOn : t.groundingOn,
+        billingMode: meta.billingMode || t.billingMode || 'unknown',
+        beforeSendTokens: t.beforeSendTokens,
+        preReplyTokens: resolvedPre,
+        preReplyCaptured: resolvedCaptured,
+        postReplyTokens: postPage,
+        visibleOutTok,
+        estUserTokens: t.estUserTokens,
+        thinkingDurationMs: meta.thinkingDurationMs ?? null,
+        tokenSource: finalSource
+      };
+      emitUsageEvent({
+        ...baseEv,
+        kind: 'turn_end',
+        outcome,
+        ...(extra.resetMs ? { resetMs: extra.resetMs } : {}),
+        ...(extra.errorSnippet ? { errorSnippet: extra.errorSnippet } : {})
+      });
+      if (outcome === 'quota') {
+        emitUsageEvent({
+          ...baseEv,
+          kind: 'quota_hit',
+          outcome: 'quota',
+          ...(extra.replyFingerprint ? { replyFingerprint: extra.replyFingerprint } : {}),
+          ...(extra.resetMs ? { resetMs: extra.resetMs } : {}),
+          ...(extra.errorSnippet ? { errorSnippet: extra.errorSnippet } : {})
+        });
+      }
+    };
+    if (typeof t.accountKey === 'string' && /^[a-f0-9]{8}$/i.test(t.accountKey)) emitEnd();
+    else if (t.accountKey && !meta.accountKey) emitEnd();
+    else void ensureUsagePrefs().then(emitEnd);
+  }
+
   function stopSession(tabId, nextState = 'idle', message = null, tone = 'info', { attention = null, keepColab = false, explicit = false } = {}) {
     const s = sessions.get(tabId);
     if (!s || (explicit && s.colabStopState === 'stopping')) return;
+    if (s.activeUsageTurn) finishUsageTurn(s, 'aborted', null);
     const otherActive = [...sessions.values()].some(other => other !== s && (other.serveFiles || other.recoverErrors));
     const stopOwnedColab = explicit && !otherActive &&
       (s.colabStopState || $('opt-colab').checked || typeof chrome?.runtime?.connectNative === 'function');
@@ -3308,6 +3678,7 @@
   }
   function clearAllSessions() {
     for (const [tabId, s] of [...sessions.entries()]) {
+      if (s.activeUsageTurn) finishUsageTurn(s, 'aborted', null);
       s.runId++;
       clearSessionTimer(s);
       chrome.tabs?.update?.(tabId, { autoDiscardable: true })?.catch?.(() => {});
@@ -3317,6 +3688,7 @@
     $('auto-recover').checked = false;
     updateAutoMeta();
     renderSessionStrip();
+    if (lastUsageSummary) renderUsageSummary(lastUsageSummary);
   }
   function scheduleAutoPoll(s, runId = s?.runId, delayMs = AUTO_POLL_MS) {
     if (!s) return;
@@ -3582,6 +3954,8 @@
         ns.sectorNum = nextSectorNum;
         ns.autoSawGenerating = true;
         ns.justStarted = false;
+        if (preferredModel) ns.currentModel = preferredModel;
+        markAutoPromptSent(ns, outbound, null, { freshChat: true, ...(preferredModel ? { modelOverride: preferredModel } : {}) });
         if (originalTask) ns.lastOriginalTask = originalTask;
         if (triedModels) for (const m of triedModels) ns.triedModels.add(m);
         if (triedOverflowUrls) for (const u of triedOverflowUrls) ns.triedOverflowUrls.add(u);
@@ -3653,6 +4027,7 @@
         session.lastResumePrompt = resume;
         const fillRes = await agentOnTab(tabId, 'fill', { prompt: resume, autoSend: true, rejectNonEmptyDraft: true, appendTaskMarker: false });
         if (fillRes?.ok && !fillRes?.sendFailed && !fillRes?.draftBlocked) {
+          markAutoPromptSent(session, resume, st);
           session.autoSawGenerating = true;
           session.phase = 'Reloaded — resumed generation…';
           notifyView(tabId, `Reloaded crashed tab (${attempt}/3) and resumed without replaying prior command.`, 'ok');
@@ -3714,6 +4089,7 @@
       next.attention = null;
     }
     renderSessionStrip();
+    if (lastUsageSummary) renderUsageSummary(lastUsageSummary);
   }
 
   async function pollAutoStep(targetTabId = null) {
@@ -3749,6 +4125,7 @@
         const fillRes = await agentOnTab(tabId, 'fill', { prompt: resume, autoSend: true, rejectNonEmptyDraft: true, appendTaskMarker: false });
         if (stale()) return;
         if (fillRes?.ok && !fillRes?.sendFailed && !fillRes?.draftBlocked) {
+          markAutoPromptSent(session, resume, null);
           session.autoSawGenerating = true;
           session.phase = 'Quota restored — resumed…';
           diagLog.info('auto.quota_resumed', { tabId, sectorNum: session.sectorNum });
@@ -3770,16 +4147,23 @@
       });
       if (stale()) return;
       if (!st.generating && st.draftNonEmpty && st.draftMatchesLastSent === true && lastSentCandidate) {
-        try {
-          const clr = await agentOnTab(tabId, 'clearDraft', { expected: lastSentCandidate });
-          if (stale()) return;
-          if (clr?.cleared) {
-            st.draftNonEmpty = false;
-            st.draftText = '';
-            st.draftMatchesLastSent = false;
-            diagLog.info('auto.stale_draft_cleared', { tabId });
-          }
-        } catch {}
+        const at = session.activeUsageTurn;
+        const turnConfirmed = !at || at.sawGenerating === true ||
+          (st.replyId != null && at.sentReplyId != null && st.replyId !== at.sentReplyId) ||
+          Boolean(st.replyFingerprint && at.sentReplyFingerprint && st.replyFingerprint !== at.sentReplyFingerprint);
+        if (turnConfirmed) {
+          try {
+            const clr = await agentOnTab(tabId, 'clearDraft', { expected: lastSentCandidate });
+            if (stale()) return;
+            if (clr?.cleared) {
+              st.draftNonEmpty = false;
+              st.draftText = '';
+              st.draftMatchesLastSent = false;
+              session.lastAutoSentPrompt = '';
+              diagLog.info('auto.stale_draft_cleared', { tabId });
+            }
+          } catch {}
+        }
       }
       session.tabErrorRetries = 0;
       session.waitingForTabAccess = false;
@@ -3789,6 +4173,7 @@
       const tokenUsage = st.tokenUsage || { used: 0, limit: DEFAULT_TOKEN_LIMIT, source: 'estimated' };
       session.lastTokenUsage = tokenUsage;
       if (st.currentModel) session.currentModel = st.currentModel;
+      if (st.usageMeta) session.lastUsageMeta = st.usageMeta;
       if (st.originalTask) session.lastOriginalTask = st.originalTask;
       if (st.replyText) session.lastReplyText = st.replyText;
       if (isViewing(tabId)) updateAutoMeta();
@@ -3822,6 +4207,7 @@
         session.pendingErrorFp = '';
         if (session.state === 'retry_countdown') session.state = 'polling';
         session.autoSawGenerating = true;
+        captureUsagePreReply(session, st);
         const progressKey = st.genProgressKey || `${st.replyText?.length || 0}:${tokenUsage.used}`;
         const now = Date.now();
         if (!session.lastGenProgressAt || session.lastGenProgressKey !== progressKey) {
@@ -3886,6 +4272,7 @@
           resetPendingEmpty(session);
         }
         if (errType === 'quota') {
+          finishUsageTurn(session, 'quota', st, { errorSnippet: st.replyError, resetMs: st.replyErrorResetMs, replyFingerprint: fingerprint });
           if (st.currentModel) session.triedModels.add(st.currentModel.toLowerCase());
           const candidates = String(gset.quotaFallbackModels || '').split(',').map(x => x.trim()).filter(Boolean);
           if (session.recoverErrors && gset.quotaAutoSwitch && session.tabHost === 'aistudio.google.com' && candidates.length) {
@@ -3905,6 +4292,7 @@
                 if (stale()) return;
                 if (fillRes?.ok && !fillRes?.sendFailed && !fillRes?.draftBlocked) {
                   if (fingerprint) { session.handledReplies.add(fingerprint); void persistHandledReply(fingerprint); }
+                  markAutoPromptSent(session, resume, st, { modelOverride: sw.model });
                   session.autoSawGenerating = true;
                   session.phase = `Switched to ${sw.model} — continuing…`;
                   notifyView(tabId, `Daily quota hit — auto-switched model to ${sw.model} and resumed.`, 'ok');
@@ -3998,6 +4386,8 @@
           else errMsg = `Auto-serve paused: chat returned an error (${st.replyError}).`;
           // Keep the owned Colab runtime alive across transient chat failures so a
           // multi-hour run can continue once the user/AI resumes; explicit stop only.
+          const errOutcome = /safety|blocked|prohibited|policy/i.test(String(st.replyError || '')) ? 'safety' : 'error';
+          finishUsageTurn(session, errOutcome, st, { errorSnippet: st.replyError });
           stopSession(tabId, 'paused', errMsg, 'warn', { attention: 'paused', keepColab: true });
           return;
         }
@@ -4036,10 +4426,14 @@
         const fillRes = await agentOnTab(tabId, 'fill', { prompt: resume, autoSend: true, rejectNonEmptyDraft: true, appendTaskMarker: false });
         if (stale()) return;
         if (fillRes?.draftBlocked) {
+          const retryOutcome = /safety|blocked|prohibited|policy/i.test(String(st.replyError || '')) ? 'safety' : 'error';
+          finishUsageTurn(session, retryOutcome, st, { errorSnippet: st.replyError });
           stopSession(tabId, 'paused', 'Auto-recover paused: chat box has unsent draft text.', 'warn', { attention: 'paused' });
           return;
         }
         if (fillRes?.sendFailed || !fillRes?.ok) {
+          const retryOutcome = /safety|blocked|prohibited|policy/i.test(String(st.replyError || '')) ? 'safety' : 'error';
+          finishUsageTurn(session, retryOutcome, st, { errorSnippet: st.replyError });
           pauseAfterAutoFill(tabId, fillRes, 'Auto-recover paused: ' + (fillRes?.error || 'could not submit continue prompt.'));
           return;
         }
@@ -4049,6 +4443,9 @@
         session.retryAt = 0;
         session.pendingErrorFp = '';
         session.state = 'polling';
+        const retryOutcome = /safety|blocked|prohibited|policy/i.test(String(st.replyError || '')) ? 'safety' : 'error';
+        finishUsageTurn(session, retryOutcome, st, { errorSnippet: st.replyError });
+        markAutoPromptSent(session, resume, st);
         session.autoSawGenerating = true;
         session.phase = `Resumed (${session.errorRetries}/${MAX_ERROR_RETRIES}) — waiting…`;
         diagLog.warn('auto.recover', { tabId, attempt: session.errorRetries, max: MAX_ERROR_RETRIES, source: errSource, error: st.replyError, hasReply: !!st.hasReply, replyId: st.replyId ?? null });
@@ -4060,6 +4457,9 @@
 
       // No error on this poll: a transient/stale error (e.g. tab in background, DOM mid-render) must not
       // leave an elapsed countdown behind that would fire "continue" instantly on the next flicker.
+      if (canCloseUsageTurnOk(session.activeUsageTurn, st, fingerprint)) {
+        finishUsageTurn(session, 'ok', st);
+      }
       if (session.retryAt || session.pendingErrorFp) {
         session.retryAt = 0;
         session.pendingErrorFp = '';
@@ -4301,9 +4701,11 @@
               commitCount: gitAutoState?.isAutoBranch ? (Number(gitAutoState.autoCommitCount) || 0) : 0,
               isSectorRollover: Boolean(gset.autoRollover)
             });
-            const fillRes = await agentOnTab(tabId, 'fill', { prompt: withColabGuidance(wrapUp), autoSend: true, rejectNonEmptyDraft: true });
+            const wrapPrompt = withColabGuidance(wrapUp);
+            const fillRes = await agentOnTab(tabId, 'fill', { prompt: wrapPrompt, autoSend: true, rejectNonEmptyDraft: true });
             if (stale()) return;
             if (fillRes?.ok && !fillRes?.sendFailed && !fillRes?.draftBlocked) {
+              markAutoPromptSent(session, wrapPrompt, st);
               if (fingerprint) session.handledReplies.add(fingerprint);
               session.state = 'awaiting_wrap_up';
               session.phase = 'Waiting for wrap-up…';
@@ -4567,6 +4969,7 @@
               if (stale()) return;
               if (fillWrap?.ok && !fillWrap?.sendFailed && !fillWrap?.draftBlocked) {
                 session.lastAutoSentPrompt = wrapPrompt;
+                recordUsageTurnSent(session, wrapPrompt, st);
                 session.handledReplies.add(fingerprint);
                 void persistHandledReply(fingerprint);
                 session.state = 'awaiting_wrap_up';
@@ -4587,6 +4990,7 @@
               fillRes = await agentOnTab(tabId, 'fill', { prompt: outbound, autoSend: true, rejectNonEmptyDraft: true, appendTaskMarker: false });
               if (stale()) return;
               if (fillRes?.ok && !fillRes?.sendFailed && !fillRes?.draftBlocked) {
+                markAutoPromptSent(session, outbound, st);
                 session.handledReplies.add(fingerprint);
                 void persistHandledReply(fingerprint);
                 session.rounds += 1;
@@ -4772,6 +5176,7 @@
             if (stale()) return;
             if (fillRes?.ok && !fillRes?.sendFailed && !fillRes?.draftBlocked) {
               session.lastAutoSentPrompt = nudgePrompt;
+              recordUsageTurnSent(session, nudgePrompt, st);
               session.handledReplies.add(fingerprint);
               session.execNudgeCount += 1;
               session.rounds += 1;
@@ -4824,6 +5229,7 @@
               if (stale()) return;
               if (fillWrap?.ok && !fillWrap?.sendFailed && !fillWrap?.draftBlocked) {
                 session.lastAutoSentPrompt = wrapPrompt;
+                recordUsageTurnSent(session, wrapPrompt, st);
                 session.handledReplies.add(fingerprint);
                 session.state = 'awaiting_wrap_up';
                 session.phase = 'Waiting for wrap-up…';
@@ -4852,6 +5258,7 @@
             if (stale()) return;
             if (fillRes?.ok && !fillRes?.sendFailed && !fillRes?.draftBlocked) {
               session.lastAutoSentPrompt = feedback;
+              recordUsageTurnSent(session, feedback, st);
               session.handledReplies.add(fingerprint);
               void persistHandledReply(fingerprint);
               session.rounds += 1;
@@ -5042,6 +5449,7 @@
         if (fillRes?.draftBlocked) { stopSession(tabId, 'paused', 'Auto-serve paused: chat box has unsent draft text.', 'warn', { attention: 'paused' }); return; }
         if (fillRes?.sendFailed || !fillRes?.ok) { pauseAfterAutoFill(tabId, fillRes, 'Auto-serve paused: ' + (fillRes?.error || 'could not submit wrap-up prompt.')); return; }
         session.lastAutoSentPrompt = wrapPrompt;
+        recordUsageTurnSent(session, wrapPrompt, st);
         session.handledReplies.add(fingerprint);
         session.state = 'awaiting_wrap_up';
         session.phase = 'Waiting for wrap-up…';
@@ -5060,6 +5468,7 @@
       if (busy) { scheduleAutoPoll(session, runId); return; }
 
       session.lastAutoSentPrompt = prompt;
+      recordUsageTurnSent(session, prompt, st);
       session.handledReplies.add(fingerprint);
       void persistHandledReply(fingerprint);
       session.seenRequestKeys.add(reqKey);
@@ -5161,7 +5570,11 @@
     }
     if (!s || !preserveCounters) {
       const lastResumePrompt = s?.lastResumePrompt || '';
-      if (s) { s.runId++; clearSessionTimer(s); }
+      if (s) {
+        if (s.activeUsageTurn) finishUsageTurn(s, 'aborted', null);
+        s.runId++;
+        clearSessionTimer(s);
+      }
       s = createSession(tab.id, tab.url ? new URL(tab.url).hostname : 'chat tab');
       s.lastResumePrompt = lastResumePrompt;
       sessions.set(tab.id, s);
@@ -5377,6 +5790,7 @@
       ns.autoSawGenerating = true;
       ns.justStarted = false;
       ns.handoffData = null;
+      markAutoPromptSent(ns, outbound, null, { freshChat: true });
       if (ns.attention === 'handoff') ns.attention = null;
       if (originalTask) ns.lastOriginalTask = originalTask;
       if (isViewing(targetTab.id)) updateAutoMeta();
@@ -5406,6 +5820,7 @@
     handoffTabId = null;
     $('handoff-pane').hidden = true;
     renderSessionStrip();
+    if (lastUsageSummary) renderUsageSummary(lastUsageSummary);
   };
 
   // ---- Diagnostics & logs UI ------------------------------------------------
@@ -5526,10 +5941,13 @@
     say('Cleared diagnostics logs.', 'info');
   };
 
+  $('usage-refresh').onclick = () => void refreshUsageSummary();
+  usageDetailsEl.ontoggle = () => { if (usageDetailsEl.open) void refreshUsageSummary(); };
   promptFs.autoStep = async (tabId = null) => {
     if (tabId != null) return await pollAutoStep(tabId);
     const active = [...sessions.values()].filter(s => isActiveState(s.state));
     await Promise.all(active.map(s => pollAutoStep(s.tabId)));
   };
   loadSession();
+  if (hostInstalled !== false) void refreshUsageSummary();
 })();
