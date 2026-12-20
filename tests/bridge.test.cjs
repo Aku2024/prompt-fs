@@ -1111,8 +1111,7 @@ test('outgoing Colab guidance uses fresh complete status, tracks sync dirty stat
   await h.click('colab-sync');
   output = await copy();
   assert.match(output, /Status: running \(t4; \/content\/work synced\)/);
-  h.get('response').value = '```js\nFILE: a.js\nconst quoted = `updated`;\n```';
-  await h.click('preview');
+  await h.preview([{ path: 'a.js', content: 'const quoted = `updated`;\n' }]);
   await h.click('apply');
   output = await copy();
   assert.match(output, /Status: running \(t4; local edits since last sync — run COLAB_SYNC before remote repo jobs\)/);
