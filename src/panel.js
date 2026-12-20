@@ -91,7 +91,6 @@
       autoSawGenerating: false,
       sectorNum: 1,
       triedModels: new Set(),
-      triedOverflowUrls: new Set(),
       currentModel: '',
       lastGenProgressKey: '',
       lastGenProgressAt: 0,
@@ -192,9 +191,7 @@
     tabAutoReload: { def: true, bool: true },
     quotaAutoSwitch: { def: true, bool: true },
     quotaAutoWaitReset: { def: false, bool: true },
-    quotaFallbackModels: { def: 'Gemini 4 Neon, Gemini 4 Hydrogen, Gemini Neon, Gemini Hydrogen', text: true },
-    quotaAutoOverflowUrl: { def: true, bool: true },
-    overflowChatUrls: { def: '', textarea: true, maxLen: 2000, placeholder: 'https://aistudio.google.com/u/1/prompts/new_chat' }
+    quotaFallbackModels: { def: 'Gemini 4 Neon, Gemini 4 Hydrogen, Gemini Neon, Gemini Hydrogen', text: true }
   };
   const defaultSettings = () => Object.fromEntries(Object.entries(SETTINGS_SPEC).map(([k, s]) => [k, s.def]));
   function normalizeSettings(raw) {
@@ -301,7 +298,7 @@
     h('input', {
       id: 'handoff-target-url',
       type: 'url',
-      placeholder: 'Optional target chat URL (e.g. another AI Studio account /u/1/ or chat tab)',
+      placeholder: 'Optional target chat URL (e.g. a fresh chat on a supported site)',
       'aria-label': 'Target chat URL'
     }),
     h('textarea', { id: 'handoff-prompt', 'aria-label': 'Fresh-chat continuation prompt' }),
@@ -429,8 +426,6 @@
       settingRow('tabAutoReload', 'Auto-reload crashed/hung tab', '', 'Automatically reload a crashed (RESULT_CODE_HUNG) or unresponsive chat tab and resume without replaying already-executed commands.'),
       settingRow('quotaAutoSwitch', 'Auto-switch model on daily quota', '', 'On AI Studio daily quota errors, switch to the next untried non-paid fallback model instead of looping on an exhausted model.'),
       settingRow('quotaFallbackModels', 'Quota fallback models', '', 'Comma-separated non-paid model names to try in order on AI Studio (Paid/API-key options are always skipped).'),
-      settingRow('quotaAutoOverflowUrl', 'Auto-rotate overflow URL on quota', '', 'When in-page fallback models hit daily quota, automatically open the next untried URL from the overflow queue below and keep Colab alive.'),
-      settingRow('overflowChatUrls', 'Overflow fresh-quota chat URLs (newline or comma separated)', '', 'Supported HTTPS chat URLs (e.g. another AI Studio account /u/1/ or ?authuser=2, or another chat provider). Tried in order when daily quota is exhausted.'),
       settingRow('quotaAutoWaitReset', 'Wait & resume when quota resets', '', 'If all fallback models hit daily quota and a reset duration is shown, hold in quota_wait and auto-resume after reset.'),
       settingRow('maxErrorRetries', 'Max error retries', 'times'),
       settingRow('maxAutoRounds', 'Max auto-serve rounds', 'rounds'),
@@ -3768,18 +3763,6 @@
       return null;
     }
   }
-  function parseOverflowChatUrls(raw) {
-    const seen = new Set();
-    const out = [];
-    for (const part of String(raw || '').split(/[\r\n,]+/)) {
-      const norm = normalizeSupportedChatUrl(part);
-      if (norm && !seen.has(norm)) {
-        seen.add(norm);
-        out.push(norm);
-      }
-    }
-    return out;
-  }
   function pickNewerHandoff(a, b) {
     const valid = x => x && typeof x.promptText === 'string' && x.promptText.trim();
     if (!valid(a)) return valid(b) ? b : null;
@@ -3915,7 +3898,7 @@
     }
     throw Error('Timed out waiting for chat tab to become ready.');
   }
-  async function launchFreshChatWithPrompt({ promptText, sourceTabHost = '', targetUrl = '', nextSectorNum = 2, autoServe = true, autoRecover = true, triedModels = null, triedOverflowUrls = null, originalTask = '', preferredModel = '' }) {
+  async function launchFreshChatWithPrompt({ promptText, sourceTabHost = '', targetUrl = '', nextSectorNum = 2, autoServe = true, autoRecover = true, triedModels = null, originalTask = '', preferredModel = '' }) {
     let host = sourceTabHost;
     if (!host) {
       try {
@@ -3973,8 +3956,6 @@
         markAutoPromptSent(ns, outbound, null, { freshChat: true, ...(preferredModel ? { modelOverride: preferredModel } : {}) });
         if (originalTask) ns.lastOriginalTask = originalTask;
         if (triedModels) for (const m of triedModels) ns.triedModels.add(m);
-        if (triedOverflowUrls) for (const u of triedOverflowUrls) ns.triedOverflowUrls.add(u);
-        if (targetNorm) ns.triedOverflowUrls.add(targetNorm);
         if (isViewing(tab.id)) updateAutoMeta();
       }
     }
@@ -4329,15 +4310,9 @@
           } catch {}
           if (stale()) return;
           const curNormUrl = normalizeSupportedChatUrl(curTabUrl);
-          if (curNormUrl) session.triedOverflowUrls.add(curNormUrl);
-          const overflowList = parseOverflowChatUrls(gset.overflowChatUrls);
-          const nextOverflowUrl = (session.recoverErrors && gset.quotaAutoOverflowUrl)
-            ? (overflowList.find(u => !session.triedOverflowUrls.has(u)) || '')
-            : '';
           const nextSector = (session.sectorNum || 1) + 1;
-          let handoffPromptText = '';
           if (dir) {
-            handoffPromptText = openHandoffPane({
+            openHandoffPane({
               folder: dir.name,
               originalTask: st.originalTask || session.lastOriginalTask,
               sentFiles: getAllSentFiles(session),
@@ -4346,35 +4321,13 @@
               usedTokens: tokenUsage.used,
               limitTokens: tokenUsage.limit || DEFAULT_TOKEN_LIMIT,
               sectorNum: nextSector,
-              quotaNote: `Paused due to model daily quota${resetNote}. Resume on another account/model or after quota resets.`,
-              reason: nextOverflowUrl ? 'quota_overflow' : 'quota_exhausted',
+              quotaNote: `Paused due to model daily quota${resetNote}. Resume on another model or after quota resets.`,
+              reason: 'quota_exhausted',
               sourceUrl: curNormUrl || curTabUrl,
-              targetUrl: nextOverflowUrl
+              targetUrl: ''
             }, tabId);
           }
           if (fingerprint) { session.handledReplies.add(fingerprint); void persistHandledReply(fingerprint); }
-          if (nextOverflowUrl && handoffPromptText) {
-            session.triedOverflowUrls.add(nextOverflowUrl);
-            try {
-              const newTab = await launchFreshChatWithPrompt({
-                promptText: handoffPromptText,
-                sourceTabHost: session.tabHost,
-                targetUrl: nextOverflowUrl,
-                nextSectorNum: nextSector,
-                autoServe: session.serveFiles,
-                autoRecover: session.recoverErrors,
-                triedModels: null,
-                triedOverflowUrls: session.triedOverflowUrls,
-                originalTask: st.originalTask || session.lastOriginalTask,
-                preferredModel: ''
-              });
-              diagLog.warn('auto.quota_overflow_rotated', { fromTabId: tabId, toTabId: newTab.id, targetUrl: nextOverflowUrl, sectorNum: nextSector });
-              stopSession(tabId, 'done', `Daily quota hit — rotated to Sector ${nextSector} on fresh-quota URL (keeping Colab alive).`, 'ok', { keepColab: true });
-              return;
-            } catch (ovErr) {
-              diagLog.warn('auto.quota_overflow_failed', { tabId, targetUrl: nextOverflowUrl, error: ovErr?.message || String(ovErr) });
-            }
-          }
           if (session.recoverErrors && gset.quotaAutoWaitReset && resetMs > 0) {
             stopColabOwnedBestEffort('quota_wait');
             session.state = 'quota_wait';
@@ -4387,7 +4340,7 @@
             return;
           }
           diagLog.warn('auto.quota_pause', { tabId, resetMs, triedModels: [...session.triedModels], error: st.replyError });
-          stopSession(tabId, 'paused', `Daily quota exhausted${resetNote}. Sector handoff saved below — switch model/account and click "Open fresh chat & resume".`, 'warn', { attention: 'handoff', keepColab: false });
+          stopSession(tabId, 'paused', `Daily quota exhausted${resetNote}. Sector handoff saved below — switch model and click "Open fresh chat & resume".`, 'warn', { attention: 'handoff', keepColab: false });
           return;
         }
         if (!session.recoverErrors || errType === 'fatal' || session.errorRetries >= MAX_ERROR_RETRIES) {

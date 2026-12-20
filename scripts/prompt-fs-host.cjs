@@ -11,7 +11,8 @@ const { isSafeRelativePath, resolvePxpipeBin, runPxpipe, normalizePxpipeModel, d
 
 const HOST_VERSION = '1.5.0';
 const DEFAULT_MODEL = defaultPxpipeModel();
-const DEFAULT_REPORAG_SCRIPT = process.env.REPORAG_SCRIPT || (process.platform === 'win32' ? 'C:\\tools\\reporag\\reporag.py' : '');
+const DEFAULT_REPORAG_SCRIPT = String(process.env.REPORAG_SCRIPT || '').trim();
+const REPORAG_API_KEY_ENV = String(process.env.REPORAG_API_KEY_ENV || '').trim();
 const DEFAULT_TIMEOUT_MS = 240_000;
 const COLAB_START_BUDGET_MS = 1_080_000;     // soft total budget (18 min); MIN_ATTEMPTS overrides it
 const COLAB_START_MAX_BUDGET_MS = 1_800_000; // hard cap on a requested budget
@@ -624,7 +625,7 @@ async function handlePing(id) {
 
 function handleRagStatus(id, msg) {
   const script = resolveReporagScript();
-  if (!script) return sendMessage({ id, ok: false, error: 'reporag.py not found (expected C:\\tools\\reporag\\reporag.py or REPORAG_SCRIPT env).' });
+  if (!script) return sendMessage({ id, ok: false, error: 'reporag.py not configured (set the REPORAG_SCRIPT environment variable).' });
   let cwd;
   try {
     cwd = resolveExecCwd({ kind: 'cmd', folder: msg.folder, cwd: msg.cwd }, '');
@@ -632,9 +633,10 @@ function handleRagStatus(id, msg) {
     return sendMessage({ id, ok: false, error: e.message || String(e), needsRoot: true });
   }
   const startedAt = Date.now();
+  const ragKeys = REPORAG_API_KEY_ENV ? [REPORAG_API_KEY_ENV] : [];
   execFile(resolvePythonBin(), [script, 'status', cwd], {
     cwd,
-    env: buildExecEnv({ refreshKeys: ['NANOGPT_API_KEY'], stripSecrets: true, allowKeys: ['NANOGPT_API_KEY'] }),
+    env: buildExecEnv({ refreshKeys: ragKeys, stripSecrets: true, allowKeys: ragKeys }),
     timeout: 15_000,
     maxBuffer: 2 * 1024 * 1024,
     windowsHide: true
@@ -674,7 +676,7 @@ function handleRagStatus(id, msg) {
 
 function handleRagSearch(id, msg) {
   const script = resolveReporagScript();
-  if (!script) return sendMessage({ id, ok: false, error: 'reporag.py not found (expected C:\\tools\\reporag\\reporag.py or REPORAG_SCRIPT env).' });
+  if (!script) return sendMessage({ id, ok: false, error: 'reporag.py not configured (set the REPORAG_SCRIPT environment variable).' });
   const query = String(msg.query || '').trim();
   if (!query) return sendMessage({ id, ok: false, error: 'Empty RAG query.' });
   let cwd;
@@ -691,9 +693,10 @@ function handleRagSearch(id, msg) {
   if (rerank) args.push('--rerank');
   args.push('--', query);
   const startedAt = Date.now();
+  const ragKeys = REPORAG_API_KEY_ENV ? [REPORAG_API_KEY_ENV] : [];
   execFile(resolvePythonBin(), args, {
     cwd,
-    env: buildExecEnv({ refreshKeys: ['NANOGPT_API_KEY'], stripSecrets: true, allowKeys: ['NANOGPT_API_KEY'] }),
+    env: buildExecEnv({ refreshKeys: ragKeys, stripSecrets: true, allowKeys: ragKeys }),
     timeout: 60_000,
     maxBuffer: 4 * 1024 * 1024,
     windowsHide: true

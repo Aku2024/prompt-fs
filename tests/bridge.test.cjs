@@ -3193,30 +3193,14 @@ test('cross-session handoff URL paste, tab reuse, fill-here, quota overflow rota
   assert.equal(h.get('auto-toggle').checked, true);
   assert.equal(h.get('auto-recover').checked, true);
 
-  // Quota auto-overflow rotation: skips invalid & current (/u/0/), rotates tab 10 -> tab 15 (/u/1/), then tab 15 -> /u/2/, keeps Colab alive, and saves to host.
-  h.get('set-overflowChatUrls').value = [
-    'http://aistudio.google.com/bad',
-    'https://aistudio.google.com/u/0/prompts/new_chat',
-    'https://aistudio.google.com/u/1/prompts/new_chat',
-    'https://aistudio.google.com/prompts/new_chat?authuser=2'
-  ].join('\n');
-  h.get('set-overflowChatUrls').onchange();
+  // Quota exhaustion pauses with a saved Sector handoff instead of rotating across accounts.
   quotaTabIds.add(10);
   const savesBefore = hostCalls.filter(c => c.action === 'handoffSave').length;
   await h.context.promptFs.autoStep(10);
   await tick(h);
-  assert.equal(activeTabId, 15, 'quota overflow should rotate from /u/0/ to existing /u/1/ tab');
+  assert.equal(h.get('handoff-pane').hidden, false);
   assert.equal(hostCalls.filter(c => c.action === 'handoffSave').length, savesBefore + 1);
-  assert.equal(hostHandoff.targetUrl, 'https://aistudio.google.com/u/1/prompts/new_chat');
-  assert.equal(hostCalls.filter(c => c.action === 'colabStop').length, 0, 'quota overflow must keep Colab alive');
-
-  // Second quota hit on tab 15 (/u/1/) rotates forward to ?authuser=2 without bouncing back to /u/1/.
-  quotaTabIds.add(15);
-  await h.context.promptFs.autoStep(15);
-  await tick(h);
-  assert.equal(createdTabs.length, 3);
-  assert.equal(createdTabs[2].url, 'https://aistudio.google.com/prompts/new_chat?authuser=2');
-  assert.equal(hostCalls.filter(c => c.action === 'colabStop').length, 0);
+  assert.equal(hostHandoff.reason, 'quota_exhausted');
 });
 
 test('per-folder opt-auto-send-secrets allows possible-secret files/outputs in Auto-serve while keeping sensitive files blocked', async () => {
